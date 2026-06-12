@@ -3,22 +3,34 @@
 # Python + PyQt5 + OpenCV + PyCharm + PyInstaller
 # ============================================================
 
-# ---------- Python ----------
+# ---------- Python 缓存 ----------
 __pycache__/
 *.py[cod]
 *.pyo
+*.pyd
 *.egg-info/
 *.egg
 .eggs/
-dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# ---------- PyInstaller 打包产物 ----------
 build/
+dist/
 *.spec
+*.exe
+*.msi
+*.zip
+*.7z
+*.rar
 
 # ---------- 虚拟环境 ----------
 .venv/
 venv/
 env/
 ENV/
+.conda/
 
 # ---------- IDE ----------
 .idea/
@@ -26,9 +38,11 @@ ENV/
 *.swp
 *.swo
 *~
+.project
+.pydevproject
+.settings/
 
-# ---------- 用户运行时数据目录（appdata 模拟） ----------
-# 运行时由 app_paths.py 在 %APPDATA% 下管理，Git 不跟踪
+# ---------- 用户运行时数据（%APPDATA% 下管理，不提交） ----------
 templates/
 students/
 answer_cards/
@@ -54,16 +68,18 @@ logs/
 *.xls
 *.csv
 
-# ---------- 本地配置 ----------
+# ---------- 本地配置（不提交） ----------
 settings.json
 *.local.json
+
+# ---------- 旧版配置文件（已迁移到 .json） ----------
+config/template_config.txt
+
+# ---------- Jupyter ----------
+.ipynb_checkpoints/
+*.ipynb
 
 # ---------- OS 杂项 ----------
 .DS_Store
 Thumbs.db
 desktop.ini
-
-# ---------- assets/ 说明 ----------
-# assets/template.png 如果是演示模板，建议提交到 Git。
-# 如果是真实考试模板，请在下面取消注释：
-# assets/template.png

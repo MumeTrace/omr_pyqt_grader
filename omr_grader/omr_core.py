@@ -8,6 +8,9 @@ from typing import Tuple, Optional
 import cv2
 import numpy as np
 
+# 调试开关：True 时在控制台打印每题各选项的 fill_score 和判定结果
+DEBUG_OMR = False
+
 
 class OMRGrader:
     """OMR 答题卡识别与评分器。
@@ -15,12 +18,12 @@ class OMRGrader:
     完整的 OMR 流程:
         图像预处理 → 自适应阈值 → 边缘检测 → 定位点检测
         → 透视变换校正 → ROI 提取 → 形态学去噪
-        → 黑色像素统计 → 多特征融合判定 → 置信度计算
+        → 多特征融合判定（fill_score） → 置信度计算
     """
 
     # ---------- 阈值常量 ----------
-    FILL_THRESHOLD = 0.30        # 填涂判定阈值（黑色像素占比）
-    UNCERTAIN_GAP = 0.10         # 最大值与次大值差距阈值
+    FILL_THRESHOLD = 0.20        # 填涂判定阈值（fill_score）
+    UNCERTAIN_GAP = 0.08         # 最大值与次大值 fill_score 差距阈值
     CLAHE_CLIP = 2.0             # CLAHE 对比度限制
     CLAHE_TILE = 8               # CLAHE 网格大小
     ADAPTIVE_BLOCK = 21          # 自适应阈值块大小
@@ -49,11 +52,12 @@ class OMRGrader:
         ], dtype=np.float32)
 
         # 透视变换目标点（左上、右上、左下、右下）
+        # 使用 w-1 / h-1 作为最大坐标（像素索引从 0 开始）
         self.dst_points = np.array([
             [0, 0],
-            [self.template_w, 0],
-            [0, self.template_h],
-            [self.template_w, self.template_h],
+            [self.template_w - 1, 0],
+            [0, self.template_h - 1],
+            [self.template_w - 1, self.template_h - 1],
         ], dtype=np.float32)
 
     # ==================== 配置加载 / 重载 ====================
@@ -82,9 +86,9 @@ class OMRGrader:
 
         self.dst_points = np.array([
             [0, 0],
-            [self.template_w, 0],
-            [0, self.template_h],
-            [self.template_w, self.template_h],
+            [self.template_w - 1, 0],
+            [0, self.template_h - 1],
+            [self.template_w - 1, self.template_h - 1],
         ], dtype=np.float32)
 
     # ==================== 模板尺寸自适应 ====================
@@ -113,9 +117,9 @@ class OMRGrader:
         # 更新透视变换目标点
         self.dst_points = np.array([
             [0, 0],
-            [self.template_w, 0],
-            [0, self.template_h],
-            [self.template_w, self.template_h],
+            [self.template_w - 1, 0],
+            [0, self.template_h - 1],
+            [self.template_w - 1, self.template_h - 1],
         ], dtype=np.float32)
 
         # 缩放所有题目的 ROI 坐标
@@ -180,15 +184,36 @@ class OMRGrader:
     def _detect_card_corners(self, binary: np.ndarray) -> np.ndarray:
         """检测答题卡的四个角点（定位点/边框角）。
 
-        策略:
-            1. 在四个角落区域搜寻轮廓，找到定位标记
-            2. 若不足 4 个点，尝试找最大的四边形轮廓
+        策略（按优先级）:
+            1. 优先检测整张答题卡最大外框四边形（最可靠）
+            2. 最大外框失败时，在四个角落区域搜寻定位标记
             3. 兜底使用图片四个角
         """
         h, w = binary.shape
-        corner_size = min(w, h) // 5  # 角落区域大小
 
-        # 四个角落的 ROI 区域
+        # 查找所有外部轮廓
+        contours, _ = cv2.findContours(binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+        # --- 策略 1: 最大外框四边形（优先） ---
+        contours_sorted = sorted(contours, key=cv2.contourArea, reverse=True)
+        for cnt in contours_sorted:
+            peri = cv2.arcLength(cnt, True)
+            approx = cv2.approxPolyDP(cnt, 0.02 * peri, True)
+            if len(approx) != 4:
+                continue
+            area = cv2.contourArea(approx)
+            # 必须满足：面积至少占图片 50%
+            if area < w * h * 0.5:
+                continue
+            # 外接矩形宽高至少占图片 60%
+            rx, ry, rw, rh = cv2.boundingRect(approx)
+            if rw < w * 0.6 or rh < h * 0.6:
+                continue
+            return approx.reshape(4, 2).astype(np.float32)
+
+        # --- 策略 2: 四角定位标记 ---
+        corner_size = min(w, h) // 5
+
         corner_regions = [
             (0, 0, corner_size, corner_size),                               # 左上
             (w - corner_size, 0, corner_size, corner_size),                 # 右上
@@ -196,12 +221,8 @@ class OMRGrader:
             (w - corner_size, h - corner_size, corner_size, corner_size),   # 右下
         ]
 
-        # 查找所有轮廓
-        contours, _ = cv2.findContours(binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-
         corner_points = []
-        for rx, ry, rw, rh in corner_regions:
-            # 筛选位于该角落区域的轮廓
+        for rx, ry, rw_roi, rh_roi in corner_regions:
             region_contours = []
             for cnt in contours:
                 M = cv2.moments(cnt)
@@ -209,11 +230,10 @@ class OMRGrader:
                     continue
                 cx = int(M["m10"] / M["m00"])
                 cy = int(M["m01"] / M["m00"])
-                if rx <= cx <= rx + rw and ry <= cy <= ry + rh:
+                if rx <= cx <= rx + rw_roi and ry <= cy <= ry + rh_roi:
                     region_contours.append(cnt)
 
             if region_contours:
-                # 取该角落面积最大的轮廓作为定位点
                 best = max(region_contours, key=cv2.contourArea)
                 M = cv2.moments(best)
                 if M["m00"] > 0:
@@ -224,26 +244,21 @@ class OMRGrader:
         if len(corner_points) >= 4:
             return np.array(corner_points[:4], dtype=np.float32)
 
-        # --- 策略 2: 尝试找最大四边形轮廓 ---
-        contours_sorted = sorted(contours, key=cv2.contourArea, reverse=True)
-        for cnt in contours_sorted[:15]:
-            peri = cv2.arcLength(cnt, True)
-            approx = cv2.approxPolyDP(cnt, 0.02 * peri, True)
-            if len(approx) == 4:
-                # 确保面积合理（至少占图片 30%）
-                if cv2.contourArea(approx) > w * h * 0.3:
-                    return approx.reshape(4, 2).astype(np.float32)
-
         # --- 策略 3: 兜底使用图片四角 ---
         return np.array([
-            [0, 0], [w, 0], [0, h], [w, h]
+            [0, 0], [w - 1, 0], [0, h - 1], [w - 1, h - 1]
         ], dtype=np.float32)
 
     # ==================== 透视变换 ====================
 
     def _order_points(self, pts: np.ndarray) -> np.ndarray:
         """将四个点排序为 [左上, 右上, 左下, 右下]。
-        排序依据: sum 最小=左上, sum 最大=右下; diff(y-x) 最小=右上, 最大=左下。
+
+        排序依据:
+            sum(x+y) 最小 → 左上
+            sum(x+y) 最大 → 右下
+            diff(y-x) 最小 → 右上
+            diff(y-x) 最大 → 左下
         """
         rect = np.zeros((4, 2), dtype=np.float32)
         s = pts.sum(axis=1)
@@ -270,12 +285,24 @@ class OMRGrader:
             1. 黑色像素占比 (black_ratio)
             2. 最大连通域面积占比 (connected_ratio)
             3. 中心区域填涂密度 (center_density)
+            4. fill_score = 0.75 * center_density + 0.25 * connected_ratio
+
+        fill_score 的设计意图:
+            - 空心圆圈：边框在 ROI 边缘，中心区域空白 → center_density ≈ 0
+            - 填涂圆圈：中心区域被填满 → center_density 高
+            - 加权后 fill_score 能有效区分填涂与未填涂
 
         返回:
             dict: 包含各项特征值和二值化后的 ROI 图像
         """
         if roi.size == 0:
-            return {"black_ratio": 0, "connected_ratio": 0, "center_density": 0, "binary": None}
+            return {
+                "black_ratio": 0.0,
+                "connected_ratio": 0.0,
+                "center_density": 0.0,
+                "fill_score": 0.0,
+                "binary": None,
+            }
 
         # Otsu 二值化（填涂为白色，背景为黑色）
         _, binary = cv2.threshold(roi, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
@@ -300,35 +327,48 @@ class OMRGrader:
         else:
             connected_ratio = 0.0
 
-        # 特征 3: 中心区域密度（排除边缘噪声）
+        # 特征 3: 中心区域密度（排除边缘噪声/圆圈边框）
+        #         取 ROI 中间 50% 区域：y 方向 25%~75%，x 方向 25%~75%
         h, w = roi.shape
-        cy1, cy2 = h // 4, 3 * h // 4
-        cx1, cx2 = w // 4, 3 * w // 4
+        cy1 = int(h * 0.25)
+        cy2 = int(h * 0.75)
+        cx1 = int(w * 0.25)
+        cx2 = int(w * 0.75)
         center = cleaned[cy1:cy2, cx1:cx2]
         center_total = center.size
         center_black = cv2.countNonZero(center) if center_total > 0 else 0
         center_density = center_black / center_total if center_total > 0 else 0.0
 
+        # 特征 4: 综合填涂分数
+        #         中心密度权重 75%（最能区分空心 vs 填涂）
+        #         连通域权重 25%（辅助排除分散噪点）
+        fill_score = 0.75 * center_density + 0.25 * connected_ratio
+
         return {
             "black_ratio": round(float(black_ratio), 4),
             "connected_ratio": round(float(connected_ratio), 4),
             "center_density": round(float(center_density), 4),
+            "fill_score": round(float(fill_score), 4),
             "binary": cleaned,
         }
 
     # ==================== 答题判定 ====================
 
     def _determine_answer(self, ratios: dict, details: dict) -> dict:
-        """根据四个选项的填涂比例判定最终答案。
+        """根据四个选项的 fill_score 判定最终答案。
 
-        判定规则（按文档要求）:
-            - 全部 < 0.30           → UNANSWERED（未填涂）
-            - 一个明显最高          → 该选项
-            - 多个 >= 0.30          → MULTI（多选）
-            - 最大值与次大值差 < 0.10 → UNCERTAIN（不确定，需复核）
+        判定规则:
+            - 全部 fill_score < FILL_THRESHOLD  → UNANSWERED（未填涂）
+            - 超过阈值的选项超过 1 个           → MULTI（多选）
+            - 最大值与次大值差值 < UNCERTAIN_GAP → UNCERTAIN（不确定）
+            - 否则                                → OK（确定）
+
+        参数:
+            ratios: {选项名: fill_score 值}
+            details: {选项名: _analyze_fill 返回值}（保留兼容，未使用）
 
         返回:
-            dict: {answer, confidence, flag, ratios, details}
+            dict: {answer, confidence, flag, filled_options, ratios}
         """
         if not ratios:
             return {"answer": "?", "confidence": 0.0, "flag": "ERROR", "ratios": {}}
@@ -399,6 +439,9 @@ class OMRGrader:
         完整流程:
             加载 → 预处理 → 定位点检测 → 透视校正 → ROI 分析 → 答案判定
 
+        如果输入图片尺寸与模板尺寸完全一致，跳过定位和透视校正，
+        直接使用原图进行 ROI 分析（避免误检测内部元素导致错位）。
+
         参数:
             image_path: 学生答题卡图片路径
 
@@ -411,38 +454,73 @@ class OMRGrader:
         """
         # 1. 加载图片
         img = self.load_image(image_path)
+        img_h, img_w = img.shape[:2]
+
+        if DEBUG_OMR:
+            print(f"[DEBUG] 输入图片尺寸: {img_w} x {img_h}")
+            print(f"[DEBUG] 模板尺寸: {self.template_w} x {self.template_h}")
 
         # 2. 预处理
         gray, equalized, binary = self._preprocess(img)
 
-        # 3. 检测答题卡角点
-        src_pts = self._detect_card_corners(binary)
+        # 3. 判断是否需要透视校正
+        if img_w == self.template_w and img_h == self.template_h:
+            # 尺寸完全一致，跳过定位和透视校正
+            warped_gray = gray
+            warped_color = img.copy()
+            if DEBUG_OMR:
+                print("[DEBUG] 图片尺寸与模板一致，跳过透视校正")
+        else:
+            # 尺寸不一致，进行定位和透视校正
+            src_pts = self._detect_card_corners(binary)
+            if DEBUG_OMR:
+                print(f"[DEBUG] 透视校正源点: {src_pts.tolist()}")
+            warped_gray = self._perspective_correct(gray, src_pts)
+            warped_color = self._perspective_correct(img, src_pts)
 
-        # 4. 透视变换校正
-        warped_gray = self._perspective_correct(gray, src_pts)
-        # 同时校正彩色图用于标注
-        warped_color = self._perspective_correct(img, src_pts)
-
-        # 5. 逐题检测
+        # 4. 逐题检测
         questions_result = {}
         for q_cfg in self.questions:
             q_id = q_cfg["id"]
-            option_ratios = {}
-            option_details = {}
+            option_ratios = {}   # 存放 fill_score
+            option_details = {}  # 存放完整 fill_info
 
             for opt_name, roi in q_cfg["options"].items():
                 x, y, w, h = roi["x"], roi["y"], roi["w"], roi["h"]
+
                 # 边界保护
-                y2, x2 = min(y + h, self.template_h), min(x + w, self.template_w)
-                roi_gray = warped_gray[y:y2, x:x2]
-                fill_info = self._analyze_fill(roi_gray)
-                option_ratios[opt_name] = fill_info["black_ratio"]
+                x1 = max(0, x)
+                y1 = max(0, y)
+                x2 = min(x + w, self.template_w)
+                y2 = min(y + h, self.template_h)
+
+                if x2 <= x1 or y2 <= y1:
+                    # ROI 完全超出边界，fill_score = 0
+                    fill_info = {
+                        "black_ratio": 0.0,
+                        "connected_ratio": 0.0,
+                        "center_density": 0.0,
+                        "fill_score": 0.0,
+                        "binary": None,
+                    }
+                else:
+                    roi_gray = warped_gray[y1:y2, x1:x2]
+                    fill_info = self._analyze_fill(roi_gray)
+
+                # 使用 fill_score 作为判定主指标
+                option_ratios[opt_name] = fill_info["fill_score"]
                 option_details[opt_name] = fill_info
 
             answer_info = self._determine_answer(option_ratios, option_details)
             questions_result[q_id] = answer_info
 
-        # 6. 生成标注图
+            if DEBUG_OMR:
+                scores_str = "  ".join(
+                    f"{o}={option_ratios[o]:.2f}" for o in sorted(option_ratios.keys())
+                )
+                print(f"  Q{q_id} {scores_str} -> {answer_info['answer']} {answer_info['flag']}")
+
+        # 5. 生成标注图
         annotated = self._draw_annotations(warped_color, questions_result)
 
         return {

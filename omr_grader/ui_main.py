@@ -7,7 +7,7 @@ from typing import Optional, List
 
 import cv2
 import numpy as np
-from PyQt5.QtCore import Qt, QTimer
+from PyQt5.QtCore import Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QPixmap, QImage
 from PyQt5.QtWidgets import (
     QApplication,
@@ -49,6 +49,8 @@ from .app_paths import (
     list_template_profiles,
     delete_template_profile,
 )
+
+from .exporter import ensure_results_dir, export_results_to_excel, export_results_to_csv
 
 
 # ==================== QSS 主题样式 ====================
@@ -116,6 +118,9 @@ QPushButton#themeBtn { background-color: #7F8C8D; color: white; }
 QPushButton#themeBtn:hover { background-color: #95A5A6; }
 QPushButton#batchBtn { background-color: #E67E22; color: white; }
 QPushButton#batchBtn:hover { background-color: #D35400; }
+QPushButton#exportBtn { background-color: #17A589; color: white; }
+QPushButton#exportBtn:hover { background-color: #148F77; }
+QPushButton#exportBtn:disabled { background-color: #AAB7B8; color: #E5E7E9; }
 QLabel#scoreLabel { font-size: 28px; font-weight: bold; color: #27AE60; padding: 8px 0px; }
 QLabel#warnLabel { font-size: 16px; font-weight: bold; color: #E74C3C; }
 QLabel#infoLabel { font-size: 14px; color: #2C3E50; padding: 4px 0px; }
@@ -190,6 +195,9 @@ QPushButton#themeBtn { background-color: #95A5A6; color: #2C3E50; }
 QPushButton#themeBtn:hover { background-color: #BDC3C7; }
 QPushButton#batchBtn { background-color: #D35400; color: white; }
 QPushButton#batchBtn:hover { background-color: #E67E22; }
+QPushButton#exportBtn { background-color: #1ABC9C; color: white; }
+QPushButton#exportBtn:hover { background-color: #17A589; }
+QPushButton#exportBtn:disabled { background-color: #566573; color: #85929E; }
 QLabel#scoreLabel { font-size: 28px; font-weight: bold; color: #2ECC71; padding: 8px 0px; }
 QLabel#warnLabel { font-size: 16px; font-weight: bold; color: #E74C3C; }
 QLabel#infoLabel { font-size: 14px; color: #ECF0F1; padding: 4px 0px; }
@@ -204,6 +212,28 @@ QHeaderView::section {
 }
 QSplitter::handle { background-color: #4A5568; width: 2px; }
 """
+
+
+# ==================== 可点击预览标签 ====================
+
+class ClickablePreviewLabel(QLabel):
+    """支持鼠标点击的预览标签，发射归一化点击坐标 (rx, ry)。"""
+
+    roi_clicked = pyqtSignal(float, float)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            pixmap = self.pixmap()
+            if pixmap is not None:
+                pw, ph = pixmap.width(), pixmap.height()
+                lw, lh = self.width(), self.height()
+                ox = (lw - pw) / 2.0 if lw > pw else 0
+                oy = (lh - ph) / 2.0 if lh > ph else 0
+                rx = (event.x() - ox) / max(pw, 1)
+                ry = (event.y() - oy) / max(ph, 1)
+                if 0 <= rx <= 1 and 0 <= ry <= 1:
+                    self.roi_clicked.emit(rx, ry)
+        super().mousePressEvent(event)
 
 
 # ==================== 模板标定对话框 ====================
@@ -223,13 +253,16 @@ class TemplateCalibrationDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("新建模板配置 — 半自动标定")
-        self.setMinimumSize(700, 600)
-        self.resize(750, 650)
+        self.setMinimumSize(850, 720)
+        self.resize(950, 780)
 
         # 状态
         self.template_image_path: str = ""
+        self.template_img: Optional[np.ndarray] = None
         self.detected_config: Optional[dict] = None
         self.preview_image: Optional[np.ndarray] = None
+        self.selected_roi: Optional[tuple] = None  # (q_id, opt_label)
+        self._preview_scale: float = 1.0
         self.calibrator = TemplateCalibrator()
 
         self._init_ui()
@@ -283,14 +316,19 @@ class TemplateCalibrationDialog(QDialog):
         param_row.addStretch()
         main_layout.addLayout(param_row)
 
-        # 布局模式
-        layout_row = QHBoxLayout()
-        layout_row.addWidget(QLabel("排列方式:"))
+        # 选项形状 + 布局模式
+        shape_layout_row = QHBoxLayout()
+        shape_layout_row.addWidget(QLabel("选项形状:"))
+        self.combo_shape = QComboBox()
+        self.combo_shape.addItems(["圆圈", "方框"])
+        shape_layout_row.addWidget(self.combo_shape)
+        shape_layout_row.addSpacing(16)
+        shape_layout_row.addWidget(QLabel("排列方式:"))
         self.combo_layout = QComboBox()
         self.combo_layout.addItems(["单列纵向", "双列纵向", "多列网格"])
-        layout_row.addWidget(self.combo_layout)
-        layout_row.addStretch()
-        main_layout.addLayout(layout_row)
+        shape_layout_row.addWidget(self.combo_layout)
+        shape_layout_row.addStretch()
+        main_layout.addLayout(shape_layout_row)
 
         # 操作按钮行
         btn_row = QHBoxLayout()
@@ -319,15 +357,274 @@ class TemplateCalibrationDialog(QDialog):
         self.detect_status.setObjectName("infoLabel")
         main_layout.addWidget(self.detect_status)
 
-        # 预览区域
-        self.preview_label = QLabel()
+        # 编辑工具区
+        edit_group = QHBoxLayout()
+        self.roi_selection_label = QLabel("当前选中：无")
+        self.roi_selection_label.setObjectName("infoLabel")
+        self.roi_selection_label.setMinimumWidth(180)
+        edit_group.addWidget(self.roi_selection_label)
+
+        edit_group.addWidget(QLabel("题号:"))
+        self.spin_edit_qid = QSpinBox()
+        self.spin_edit_qid.setRange(1, 200)
+        self.spin_edit_qid.setValue(1)
+        self.spin_edit_qid.setMaximumWidth(60)
+        edit_group.addWidget(self.spin_edit_qid)
+
+        edit_group.addWidget(QLabel("选项:"))
+        self.combo_edit_opt = QComboBox()
+        self.combo_edit_opt.setMaximumWidth(60)
+        edit_group.addWidget(self.combo_edit_opt)
+        main_layout.addLayout(edit_group)
+
+        # 编辑按钮行 1
+        edit_btn1 = QHBoxLayout()
+        btn_style = "secondaryBtn"
+        self.btn_move_left = QPushButton("左移")
+        self.btn_move_left.setObjectName(btn_style)
+        self.btn_move_left.clicked.connect(lambda: self._nudge_roi(-5, 0))
+        edit_btn1.addWidget(self.btn_move_left)
+
+        self.btn_move_right = QPushButton("右移")
+        self.btn_move_right.setObjectName(btn_style)
+        self.btn_move_right.clicked.connect(lambda: self._nudge_roi(5, 0))
+        edit_btn1.addWidget(self.btn_move_right)
+
+        self.btn_move_up = QPushButton("上移")
+        self.btn_move_up.setObjectName(btn_style)
+        self.btn_move_up.clicked.connect(lambda: self._nudge_roi(0, -5))
+        edit_btn1.addWidget(self.btn_move_up)
+
+        self.btn_move_down = QPushButton("下移")
+        self.btn_move_down.setObjectName(btn_style)
+        self.btn_move_down.clicked.connect(lambda: self._nudge_roi(0, 5))
+        edit_btn1.addWidget(self.btn_move_down)
+
+        self.btn_enlarge = QPushButton("放大")
+        self.btn_enlarge.setObjectName(btn_style)
+        self.btn_enlarge.clicked.connect(lambda: self._resize_roi(2))
+        edit_btn1.addWidget(self.btn_enlarge)
+
+        self.btn_shrink = QPushButton("缩小")
+        self.btn_shrink.setObjectName(btn_style)
+        self.btn_shrink.clicked.connect(lambda: self._resize_roi(-2))
+        edit_btn1.addWidget(self.btn_shrink)
+
+        edit_btn1.addStretch()
+        main_layout.addLayout(edit_btn1)
+
+        # 编辑按钮行 2
+        edit_btn2 = QHBoxLayout()
+        self.btn_delete_roi = QPushButton("删除选中框")
+        self.btn_delete_roi.setObjectName("dangerBtn")
+        self.btn_delete_roi.clicked.connect(self._on_delete_roi)
+        edit_btn2.addWidget(self.btn_delete_roi)
+
+        self.btn_add_roi = QPushButton("新增选项框")
+        self.btn_add_roi.setObjectName("primaryBtn")
+        self.btn_add_roi.clicked.connect(self._on_add_roi)
+        edit_btn2.addWidget(self.btn_add_roi)
+
+        edit_btn2.addStretch()
+        main_layout.addLayout(edit_btn2)
+
+        # 预览区域（可点击）
+        self.preview_label = ClickablePreviewLabel()
         self.preview_label.setAlignment(Qt.AlignCenter)
         self.preview_label.setMinimumHeight(300)
         self.preview_label.setStyleSheet(
             "border: 1px dashed #AAA; border-radius: 6px;"
         )
         self.preview_label.setText("预览区域")
+        self.preview_label.roi_clicked.connect(self._on_preview_clicked)
         main_layout.addWidget(self.preview_label, stretch=1)
+
+    # ---- 编辑工具方法 ----
+
+    def _update_option_combo(self, opts: list):
+        """更新选项下拉框。"""
+        self.combo_edit_opt.clear()
+        self.combo_edit_opt.addItems(opts)
+
+    def _on_preview_clicked(self, rx: float, ry: float):
+        """预览图点击 → 查找最近的 ROI。"""
+        if self.detected_config is None or self.template_img is None:
+            return
+        tw = self.detected_config["template"]["width"]
+        th = self.detected_config["template"]["height"]
+        tx = int(rx * tw)
+        ty = int(ry * th)
+
+        best_roi = None
+        best_dist = float("inf")
+        for q in self.detected_config.get("questions", []):
+            for opt_label, roi in q["options"].items():
+                cx = roi["x"] + roi["w"] / 2.0
+                cy = roi["y"] + roi["h"] / 2.0
+                d = (cx - tx) ** 2 + (cy - ty) ** 2
+                if d < best_dist:
+                    best_dist = d
+                    best_roi = (q["id"], opt_label)
+
+        max_dist = (max(tw, th) * 0.05) ** 2
+        if best_roi and best_dist < max_dist:
+            self.selected_roi = best_roi
+            self.spin_edit_qid.setValue(best_roi[0])
+            idx = self.combo_edit_opt.findText(best_roi[1])
+            if idx >= 0:
+                self.combo_edit_opt.setCurrentIndex(idx)
+            self.roi_selection_label.setText(
+                f"当前选中：第 {best_roi[0]} 题 {best_roi[1]}")
+        else:
+            self.selected_roi = None
+            self.roi_selection_label.setText("当前选中：无")
+
+        self._refresh_editor_preview()
+
+    def _get_roi(self, q_id, opt_label):
+        """获取指定题号选项的 ROI dict。"""
+        for q in self.detected_config.get("questions", []):
+            if q["id"] == q_id:
+                return q["options"].get(opt_label)
+        return None
+
+    def _nudge_roi(self, dx: int, dy: int):
+        """移动选中 ROI。"""
+        if self.selected_roi is None or self.detected_config is None:
+            return
+        roi = self._get_roi(*self.selected_roi)
+        if roi is None:
+            return
+        tw = self.detected_config["template"]["width"]
+        th = self.detected_config["template"]["height"]
+        roi["x"] = max(0, min(roi["x"] + dx, tw - roi["w"]))
+        roi["y"] = max(0, min(roi["y"] + dy, th - roi["h"]))
+        self._refresh_editor_preview()
+
+    def _resize_roi(self, dp: int):
+        """调整选中 ROI 大小。"""
+        if self.selected_roi is None or self.detected_config is None:
+            return
+        roi = self._get_roi(*self.selected_roi)
+        if roi is None:
+            return
+        tw = self.detected_config["template"]["width"]
+        th = self.detected_config["template"]["height"]
+        new_w = max(10, roi["w"] + dp * 2)
+        new_h = max(10, roi["h"] + dp * 2)
+        cx = roi["x"] + roi["w"] / 2.0
+        cy = roi["y"] + roi["h"] / 2.0
+        roi["x"] = max(0, min(int(cx - new_w / 2), tw - new_w))
+        roi["y"] = max(0, min(int(cy - new_h / 2), th - new_h))
+        roi["w"] = new_w
+        roi["h"] = new_h
+        self._refresh_editor_preview()
+
+    def _on_delete_roi(self):
+        """删除选中 ROI。"""
+        if self.selected_roi is None or self.detected_config is None:
+            QMessageBox.warning(self, "提示", "请先在预览图上点击选中一个选项框")
+            return
+        q_id, opt_label = self.selected_roi
+        reply = QMessageBox.question(
+            self, "确认删除",
+            f"确定要删除第 {q_id} 题 {opt_label} 的选项框吗？",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+        for q in self.detected_config.get("questions", []):
+            if q["id"] == q_id:
+                if opt_label in q["options"]:
+                    del q["options"][opt_label]
+                break
+        self.selected_roi = None
+        self.roi_selection_label.setText("当前选中：无")
+        self._refresh_editor_preview()
+
+    def _on_add_roi(self):
+        """新增 ROI。"""
+        if self.detected_config is None:
+            return
+        q_id = self.spin_edit_qid.value()
+        opt_label = self.combo_edit_opt.currentText()
+        if not opt_label:
+            return
+
+        # 检查是否已存在
+        existing = self._get_roi(q_id, opt_label)
+        if existing:
+            reply = QMessageBox.question(
+                self, "已存在",
+                f"第 {q_id} 题 {opt_label} 选项框已存在，是否覆盖？",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+            )
+            if reply != QMessageBox.Yes:
+                return
+
+        # 计算默认尺寸（取已有 ROI 的平均值）
+        all_w, all_h = [], []
+        for q in self.detected_config.get("questions", []):
+            for r in q["options"].values():
+                all_w.append(r["w"])
+                all_h.append(r["h"])
+        avg_w = int(np.mean(all_w)) if all_w else 40
+        avg_h = int(np.mean(all_h)) if all_h else 40
+        tw = self.detected_config["template"]["width"]
+        th = self.detected_config["template"]["height"]
+        # 默认放在模板中央
+        cx, cy = tw // 2, th // 2
+        new_roi = {
+            "x": max(0, cx - avg_w // 2),
+            "y": max(0, cy - avg_h // 2),
+            "w": avg_w,
+            "h": avg_h,
+        }
+
+        # 找到或创建题目
+        found = False
+        for q in self.detected_config.get("questions", []):
+            if q["id"] == q_id:
+                q["options"][opt_label] = new_roi
+                found = True
+                break
+        if not found:
+            self.detected_config.setdefault("questions", []).append({
+                "id": q_id, "options": {opt_label: new_roi},
+            })
+
+        self.selected_roi = (q_id, opt_label)
+        self.spin_edit_qid.setValue(q_id)
+        idx = self.combo_edit_opt.findText(opt_label)
+        if idx >= 0:
+            self.combo_edit_opt.setCurrentIndex(idx)
+        self.roi_selection_label.setText(f"当前选中：第 {q_id} 题 {opt_label}")
+        self._refresh_editor_preview()
+
+    def _refresh_editor_preview(self):
+        """重绘预览图 — 所有 ROI 绿框 + 选中 ROI 加粗红框。"""
+        if self.template_img is None or self.detected_config is None:
+            return
+        img = self.template_img.copy()
+        for q in self.detected_config.get("questions", []):
+            for opt_label, roi in q["options"].items():
+                x, y, w, h = roi["x"], roi["y"], roi["w"], roi["h"]
+                is_sel = (self.selected_roi == (q["id"], opt_label))
+                color = (0, 0, 255) if is_sel else (0, 200, 0)
+                thick = 3 if is_sel else 1
+                cv2.rectangle(img, (x, y), (x + w, y + h), color, thick)
+                label = f"{q['id']}{opt_label}"
+                tx, ty = x + w + 2, y + h // 2 + 5
+                (tw2, th2), _ = cv2.getTextSize(
+                    label, cv2.FONT_HERSHEY_SIMPLEX, 0.35, 1)
+                cv2.rectangle(img, (tx - 1, ty - th2 - 2),
+                              (tx + tw2 + 2, ty + 2), color, -1)
+                cv2.putText(img, label, (tx, ty),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.35,
+                            (255, 255, 255), 1)
+
+        self.preview_image = img
+        self._show_preview(img)
 
     # ---- 事件 ----
 
@@ -367,6 +664,10 @@ class TemplateCalibrationDialog(QDialog):
         self.upload_status.setText(os.path.basename(path))
         self.detected_config = None
         self.preview_image = None
+        self.template_img = None
+        self.selected_roi = None
+        self.roi_selection_label.setText("当前选中：无")
+        self._update_option_combo([])
         self.btn_save.setEnabled(False)
 
     def _on_detect(self):
@@ -381,6 +682,8 @@ class TemplateCalibrationDialog(QDialog):
 
         q_count = self.spin_question_count.value()
         layout_mode = self.combo_layout.currentText()
+        shape_map = {"圆圈": "circle", "方框": "square"}
+        option_shape = shape_map.get(self.combo_shape.currentText(), "circle")
 
         self.btn_detect.setEnabled(False)
         self.btn_detect.setText("正在检测...")
@@ -389,6 +692,7 @@ class TemplateCalibrationDialog(QDialog):
         try:
             config, preview, err = self.calibrator.generate_config(
                 self.template_image_path, q_count, valid_opts, layout_mode,
+                option_shape=option_shape,
             )
         except Exception as e:
             config, preview, err = None, None, str(e)
@@ -399,6 +703,9 @@ class TemplateCalibrationDialog(QDialog):
         if config is None:
             self.detected_config = None
             self.preview_image = None
+            self.template_img = None
+            self.selected_roi = None
+            self.roi_selection_label.setText("当前选中：无")
             self.btn_save.setEnabled(False)
             self.detect_status.setText(f"检测失败: {err}")
             self.preview_label.setText("检测失败")
@@ -411,16 +718,26 @@ class TemplateCalibrationDialog(QDialog):
         if name:
             self.detected_config["profile_name"] = name
 
-        self.preview_image = preview
+        # 保存模板原图供编辑使用
+        self.template_img = img = self.calibrator.load_image(
+            self.template_image_path
+        )
+
+        # 初始化编辑控件：选项下拉框、选中状态
+        self._update_option_combo(valid_opts)
+        self.selected_roi = None
+        self.roi_selection_label.setText("当前选中：无（点击预览图选中选项框）")
         self.btn_save.setEnabled(True)
 
         total = q_count * len(valid_opts)
-        detected = len(config["questions"]) * len(valid_opts)
+        detected = sum(len(q["options"]) for q in config.get("questions", []))
         self.detect_status.setText(
-            f"检测成功！期望 {total} 个选项框，已检测 {detected} 个。请确认后保存。"
+            f"检测成功！期望 {total} 个选项框，已检测 {detected} 个。"
+            " 点击预览图可选中编辑。"
         )
 
-        self._show_preview(preview)
+        self.preview_image = preview
+        self._refresh_editor_preview()
 
     def _on_save(self):
         if self.detected_config is None:
@@ -432,9 +749,41 @@ class TemplateCalibrationDialog(QDialog):
             QMessageBox.warning(self, "提示", "请输入模板名称")
             return
 
+        # --- 校验完整性 ---
+        option_labels = self.detected_config.get("option_labels", [])
+        q_count = self.detected_config.get("question_count", 0)
+        missing = []
+        for q_id in range(1, q_count + 1):
+            found = False
+            for q in self.detected_config.get("questions", []):
+                if q["id"] == q_id:
+                    found = True
+                    for opt in option_labels:
+                        if opt not in q["options"]:
+                            missing.append(f"  第 {q_id} 题 缺少选项 {opt}")
+                    # 校验 ROI 有效性
+                    for opt, roi in q["options"].items():
+                        if not (roi.get("w", 0) > 0 and roi.get("h", 0) > 0):
+                            missing.append(f"  第 {q_id} 题 {opt} ROI 尺寸无效")
+                    break
+            if not found:
+                for opt in option_labels:
+                    missing.append(f"  第 {q_id} 题 缺少选项 {opt}")
+
+        if missing:
+            QMessageBox.warning(
+                self, "校验失败",
+                f"模板配置不完整，共 {len(missing)} 处缺失:\n"
+                + "\n".join(missing[:15])
+                + ("\n  ..." if len(missing) > 15 else "")
+                + "\n\n请使用编辑工具补全所有选项框后再保存。"
+            )
+            return
+
         reply = QMessageBox.question(
             self, "确认保存",
-            "请确认标注框是否覆盖每个选项区域。\n\n确认无误后点击「是」保存配置。",
+            f"共 {q_count} 题 × {len(option_labels)} 选项 = {q_count * len(option_labels)} 个 ROI。\n\n"
+            "确认无误后点击「是」保存配置。",
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
         )
         if reply != QMessageBox.Yes:
@@ -490,7 +839,32 @@ class TemplateCalibrationDialog(QDialog):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        if self.preview_image is not None:
+        if self.template_img is not None and self.detected_config is not None:
+            # 有编辑上下文 → 重绘带 ROI 框的预览
+            h, w = self.template_img.shape[:2]
+            lw = self.preview_label.width()
+            lh = self.preview_label.height()
+            if lw < 10 or lh < 10:
+                lw, lh = 400, 300
+            img = self.template_img.copy()
+            for q in self.detected_config.get("questions", []):
+                for opt_label, roi in q["options"].items():
+                    x, y, rw_roi, rh_roi = roi["x"], roi["y"], roi["w"], roi["h"]
+                    is_sel = (self.selected_roi == (q["id"], opt_label))
+                    color = (0, 0, 255) if is_sel else (0, 200, 0)
+                    thick = 3 if is_sel else 1
+                    cv2.rectangle(img, (x, y), (x + rw_roi, y + rh_roi), color, thick)
+                    label = f"{q['id']}{opt_label}"
+                    tx, ty = x + rw_roi + 2, y + rh_roi // 2 + 5
+                    (tw2, th2), _ = cv2.getTextSize(
+                        label, cv2.FONT_HERSHEY_SIMPLEX, 0.35, 1)
+                    cv2.rectangle(img, (tx - 1, ty - th2 - 2),
+                                  (tx + tw2 + 2, ty + 2), color, -1)
+                    cv2.putText(img, label, (tx, ty),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.35,
+                                (255, 255, 255), 1)
+            self._show_preview(img)
+        elif self.preview_image is not None:
             self._show_preview(self.preview_image)
 
 
@@ -531,6 +905,7 @@ class MainWindow(QWidget):
         self._template_available: bool = False
         self.student_image_path: str = ""
         self.batch_student_image_paths: List[str] = []
+        self.batch_results: List[dict] = []
         self._answer_card_path: str = ""
         self.detect_result: Optional[dict] = None
         self.grade_result: Optional[dict] = None
@@ -559,13 +934,17 @@ class MainWindow(QWidget):
             matching = [p for p in profiles if p["id"] == pid]
             if matching:
                 self._load_profile(pid)
+                self._update_answer_card_status()
                 return
 
         # 回退到内置默认配置
         self._load_fallback_template()
 
+        # 恢复标准答案卡状态（含识别按钮启用/禁用）
+        self._update_answer_card_status()
+
     def _load_fallback_template(self):
-        """回退加载内置默认 config/template_config.json。"""
+        """回退加载内置默认 config/template_config.txt。"""
         builtin = get_builtin_template_path()
         deleted = self.settings.get("template_user_deleted", False)
 
@@ -797,7 +1176,7 @@ class MainWindow(QWidget):
         gl.addLayout(br); layout.addWidget(group)
 
     def _build_answer_card_section(self, layout):
-        group = QGroupBox("标准答案卡（预留·暂不自动识别）"); gl = QVBoxLayout(group)
+        group = QGroupBox("标准答案卡识别"); gl = QVBoxLayout(group)
         self.answer_card_status_label = QLabel("当前标准答案卡：未上传")
         self.answer_card_status_label.setObjectName("infoLabel")
         self.answer_card_status_label.setWordWrap(True); gl.addWidget(self.answer_card_status_label)
@@ -808,7 +1187,17 @@ class MainWindow(QWidget):
         self.btn_delete_answer_card = QPushButton("删除标准答案卡")
         self.btn_delete_answer_card.setObjectName("dangerBtn")
         self.btn_delete_answer_card.clicked.connect(self._on_delete_answer_card); br.addWidget(self.btn_delete_answer_card)
-        gl.addLayout(br); layout.addWidget(group)
+        gl.addLayout(br)
+        br2 = QHBoxLayout()
+        self.btn_recognize_answer_card = QPushButton("识别标准答案卡")
+        self.btn_recognize_answer_card.setObjectName("primaryBtn")
+        self.btn_recognize_answer_card.clicked.connect(self._on_recognize_answer_card)
+        self.btn_recognize_answer_card.setEnabled(False); br2.addWidget(self.btn_recognize_answer_card)
+        br2.addStretch(); gl.addLayout(br2)
+        self.answer_card_recog_status = QLabel("")
+        self.answer_card_recog_status.setObjectName("infoLabel")
+        self.answer_card_recog_status.setWordWrap(True); gl.addWidget(self.answer_card_recog_status)
+        layout.addWidget(group)
 
     def _build_action_section(self, layout):
         group = QGroupBox("阅卷操作"); gl = QVBoxLayout(group)
@@ -851,6 +1240,23 @@ class MainWindow(QWidget):
         self.btn_start_batch.clicked.connect(self._on_start_batch_grade)
         self.btn_start_batch.setEnabled(False); br.addWidget(self.btn_start_batch)
         gl.addLayout(br)
+
+        # 导出按钮行
+        export_btn_row = QHBoxLayout()
+        self.btn_export_excel = QPushButton("导出 Excel")
+        self.btn_export_excel.setObjectName("exportBtn")
+        self.btn_export_excel.clicked.connect(self._on_export_excel)
+        self.btn_export_excel.setEnabled(False)
+        export_btn_row.addWidget(self.btn_export_excel)
+
+        self.btn_export_csv = QPushButton("导出 CSV")
+        self.btn_export_csv.setObjectName("exportBtn")
+        self.btn_export_csv.clicked.connect(self._on_export_csv)
+        self.btn_export_csv.setEnabled(False)
+        export_btn_row.addWidget(self.btn_export_csv)
+
+        export_btn_row.addStretch()
+        gl.addLayout(export_btn_row)
 
         self.batch_table = QTableWidget()
         self.batch_table.setColumnCount(9)
@@ -959,15 +1365,15 @@ class MainWindow(QWidget):
             QMessageBox.warning(self, "错误", f"模板配置文件不存在: {config_path}")
             return
 
-        # 重载 grader
+        # 直接读取配置获取 option_labels（不通过 reload_config 篡改 grader）
         try:
-            self.grader.reload_config(config_path)
+            import json
+            with open(config_path, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
         except Exception as e:
             QMessageBox.warning(self, "加载失败", f"无法加载模板配置: {str(e)}")
             return
 
-        # 从配置读取 option_labels
-        cfg = self.grader.config
         option_labels = cfg.get("option_labels", ["A", "B", "C", "D"])
         self.valid_options = list(option_labels)
 
@@ -981,6 +1387,12 @@ class MainWindow(QWidget):
         self.current_profile_id = profile_id
         self.current_profile_config_path = config_path
         self._profile_loaded = True
+
+        # 用 profile 配置重建 grader（不做 rescale，只加载配置）
+        try:
+            self.grader = OMRGrader(config_path)
+        except Exception:
+            pass  # 保持旧 grader，阅卷时会重建
 
         # 持久化
         self.settings["current_template_profile_id"] = profile_id
@@ -1080,7 +1492,7 @@ class MainWindow(QWidget):
             safe_copy_image(file_path, dst)
         except Exception as e:
             QMessageBox.critical(self, "复制失败", f"无法保存模板图片:\n{str(e)}"); return
-        self._adapt_template_size(dst)
+        # self._adapt_template_size(dst)  # 禁用自动缩放，避免破坏 ROI 坐标
         self.settings["template_image_path"] = dst
         self.settings["template_user_deleted"] = False
         save_settings(self.settings)
@@ -1108,16 +1520,8 @@ class MainWindow(QWidget):
         self._update_grade_button()
 
     def _adapt_template_size(self, image_path):
-        try:
-            img = OMRGrader.load_image(image_path)
-            nh, nw = img.shape[:2]
-        except Exception: return
-        ow, oh = self.grader.template_w, self.grader.template_h
-        if nw != ow or nh != oh:
-            self.grader.rescale_to_template(nw, nh)
-            QMessageBox.information(
-                self, "模板已适配",
-                f"模板尺寸已从 {ow}×{oh} 自动适配为 {nw}×{nh}。")
+        # 暂时禁用自动缩放，避免篡改 grader 内部 ROI 坐标
+        return
 
     # ==================== 选项设置（保留原逻辑）====================
     def _sync_option_ui_from_valid_options(self):
@@ -1277,8 +1681,11 @@ class MainWindow(QWidget):
         save_settings(self.settings)
         self._answer_card_path = dst
         self._update_answer_card_status()
+        self.btn_recognize_answer_card.setEnabled(True)
+        self.answer_card_recog_status.setText("已上传，可点击「识别标准答案卡」自动生成标准答案")
         QMessageBox.information(self, "已保存",
-            "标准答案卡已保存，本阶段暂不自动识别。\n\n标准答案仍需通过手动输入获得。")
+            "标准答案卡已保存。\n\n请点击「识别标准答案卡」自动生成标准答案，"
+            "或继续手动输入。")
 
     def _on_delete_answer_card(self):
         reply = QMessageBox.question(self, "确认删除",
@@ -1290,13 +1697,169 @@ class MainWindow(QWidget):
         save_settings(self.settings)
         self._answer_card_path = ""
         self._update_answer_card_status()
+        self.btn_recognize_answer_card.setEnabled(False)
+        self.answer_card_recog_status.setText("")
 
     def _update_answer_card_status(self):
         path = self.settings.get("answer_card_image_path", "")
         if path and os.path.exists(path):
             self.answer_card_status_label.setText(f"当前标准答案卡：{os.path.basename(path)}")
+            self.btn_recognize_answer_card.setEnabled(True)
         else:
             self.answer_card_status_label.setText("当前标准答案卡：未上传")
+            self.btn_recognize_answer_card.setEnabled(False)
+            self.answer_card_recog_status.setText("")
+
+    def _on_recognize_answer_card(self):
+        """识别标准答案卡，自动生成标准答案。"""
+        # 双重读取路径：settings 为主，_answer_card_path 为兜底
+        card_path = self.settings.get("answer_card_image_path", "")
+        if (not card_path or not os.path.exists(card_path)) and self._answer_card_path:
+            card_path = self._answer_card_path
+        if not card_path or not os.path.exists(card_path):
+            QMessageBox.warning(self, "提示", "请先上传标准答案卡图片")
+            return
+
+        # 获取配置路径
+        config_path = self._get_grader_config_path()
+        if not os.path.exists(config_path):
+            QMessageBox.warning(self, "配置缺失",
+                f"模板配置文件不存在:\n{config_path}\n\n请先选择或新建模板配置")
+            return
+
+        self.btn_recognize_answer_card.setEnabled(False)
+        self.btn_recognize_answer_card.setText("正在识别...")
+        self.answer_card_recog_status.setText("正在识别标准答案卡...")
+        QApplication.processEvents()
+
+        try:
+            # 用当前配置创建干净 OMRGrader
+            grader = OMRGrader(config_path)
+
+            # ---- DEBUG ----
+            import inspect
+            # 用 OMRGrader.load_image 一次性加载（detect_answers 内部会再次加载）
+            card_img = OMRGrader.load_image(card_path)
+            print("[ANSWER CARD DEBUG] OMRGrader file =", inspect.getfile(OMRGrader))
+            print("[ANSWER CARD DEBUG] config_path =", config_path)
+            print("[ANSWER CARD DEBUG] card_path =", card_path)
+            print("[ANSWER CARD DEBUG] card image size =", card_img.shape[1], "x", card_img.shape[0])
+            print("[ANSWER CARD DEBUG] template =", grader.template_w, grader.template_h)
+            print("[ANSWER CARD DEBUG] same_size =", card_img.shape[1] == grader.template_w and card_img.shape[0] == grader.template_h)
+            print("[ANSWER CARD DEBUG] profile_id =", self.current_profile_id or "(默认)")
+            print("[ANSWER CARD DEBUG] questions count =", len(grader.questions))
+            print("[ANSWER CARD DEBUG] Q1 ROI =", grader.questions[0]["options"])
+
+            detect_result = grader.detect_answers(card_path)
+            questions = detect_result["questions"]
+
+            print("[ANSWER CARD DEBUG] detect_result questions keys =", sorted(questions.keys()))
+            for q_id in sorted(questions.keys())[:5]:
+                info = questions[q_id]
+                print(f"[ANSWER CARD DEBUG]   Q{q_id}: answer={info.get('answer')}, "
+                      f"flag={info.get('flag')}, filled={info.get('filled_options')}, "
+                      f"ratios={info.get('ratios')}")
+
+            # 验证题目数量
+            expected_ids = set(q["id"] for q in grader.questions)
+            detected_ids = set(questions.keys())
+            if detected_ids != expected_ids:
+                missing = expected_ids - detected_ids
+                extra = detected_ids - expected_ids
+                msg = f"识别题目数与模板配置不一致。\n模板: {len(expected_ids)} 题\n识别: {len(detected_ids)} 题"
+                if missing:
+                    msg += f"\n未识别: {sorted(missing)}"
+                if extra:
+                    msg += f"\n多余: {sorted(extra)}"
+                QMessageBox.warning(self, "识别失败", msg)
+                return
+
+            # 收集正常 / 异常题目
+            answer_key = {}
+            abnormal = []
+            for q_id in sorted(questions.keys()):
+                info = questions[q_id]
+                flag = info.get("flag", "UNANSWERED")
+                ans = info.get("answer", "?")
+                # 只有 flag=OK 且 answer 是有效选项才接受
+                if flag == "OK" and isinstance(ans, str) and len(ans) == 1 and "A" <= ans <= "Z":
+                    answer_key[q_id] = ans
+                else:
+                    reason_map = {
+                        "UNANSWERED": "未填涂",
+                        "MULTI": "多选",
+                        "UNCERTAIN": "不确定",
+                    }
+                    reason = reason_map.get(flag, str(flag))
+                    abnormal.append((q_id, reason, ans))
+
+            if abnormal:
+                lines = ["标准答案卡存在异常，无法直接作为标准答案：", ""]
+                for q_id, reason, ans in abnormal[:12]:
+                    lines.append(f"  第 {q_id} 题：{reason}" + (f"（识别为 {ans}）" if str(ans) not in ("?", "") else ""))
+                if len(abnormal) > 12:
+                    lines.append(f"  ... 共 {len(abnormal)} 题异常")
+                lines += ["", "请重新上传标准答案卡，或手动输入标准答案。"]
+                self.answer_card_recog_status.setText(
+                    f"识别完成：{len(answer_key)} 题正常，{len(abnormal)} 题异常，请人工检查")
+                QMessageBox.warning(self, "部分识别失败", "\n".join(lines))
+
+                # 已识别正常题填入输入框供参考
+                if answer_key:
+                    answer_str = "".join(answer_key.get(q_id, "?") for q_id in sorted(expected_ids))
+                    self.answer_input.setText(answer_str)
+
+                # 显示标注图便于检查
+                annotated = detect_result.get("annotated_image")
+                if annotated is not None:
+                    self._display_image = annotated
+                    self.image_hint.setText("标准答案卡识别结果 (有异常)")
+                    self._show_image(annotated)
+            else:
+                # 全部正常
+                answer_str = "".join(answer_key[q_id] for q_id in sorted(expected_ids))
+                self.answer_input.setText(answer_str)
+
+                # 同步 valid_options（确保解析一致）
+                cfg_labels = grader.config.get("option_labels", ["A", "B", "C", "D"])
+                self.valid_options = list(cfg_labels)
+
+                try:
+                    self.standard_answers = parse_answer(answer_str, self.valid_options)
+                except ValueError as e:
+                    QMessageBox.warning(self, "解析失败",
+                        f"识别结果无法解析为有效标准答案:\n{str(e)}\n\n"
+                        "答案字符串已填入输入框，请人工检查后点击「使用标准答案」。")
+                    return
+
+                total = len(self.standard_answers)
+                answers_str = " ".join(
+                    f"{q}:{a}" for q, a in self.standard_answers.items()
+                )
+                self.answer_parsed_label.setText(f"已解析答案 ({total}题): {answers_str}")
+                self._update_grade_button()
+                self.answer_card_recog_status.setText(
+                    f"识别成功：共 {total} 题，答案已自动填入并生效")
+                print(f"[ANSWER CARD DEBUG] SUCCESS: {total} questions, answer_str={answer_str}")
+
+                annotated = detect_result.get("annotated_image")
+                if annotated is not None:
+                    self._display_image = annotated
+                    self.image_hint.setText("标准答案卡识别结果 (全部正确)")
+                    self._show_image(annotated)
+
+                QMessageBox.information(self, "识别成功",
+                    f"标准答案卡识别成功：共 {total} 题。\n\n"
+                    "标准答案已自动填入并生效，可直接进行阅卷。")
+
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            QMessageBox.critical(self, "识别失败", f"标准答案卡识别出错:\n{str(e)}")
+            self.answer_card_recog_status.setText(f"识别失败: {str(e)[:60]}")
+        finally:
+            self.btn_recognize_answer_card.setEnabled(True)
+            self.btn_recognize_answer_card.setText("识别标准答案卡")
 
     # ==================== 单张阅卷 ====================
     def _on_start_grade(self):
@@ -1315,6 +1878,22 @@ class MainWindow(QWidget):
         QApplication.processEvents()
 
         try:
+            # 使用 profile 配置（如有）或默认配置，创建干净 OMRGrader
+            import inspect
+            config_path = self._get_grader_config_path()
+            self.grader = OMRGrader(config_path)
+
+            # 同步 valid_options（从实际加载的配置读取，确保一致）
+            cfg_labels = self.grader.config.get("option_labels", ["A", "B", "C", "D"])
+            self.valid_options = list(cfg_labels)
+
+            print("[UI DEBUG] OMRGrader file =", inspect.getfile(OMRGrader))
+            print("[UI DEBUG] config_path =", config_path)
+            print("[UI DEBUG] profile_id =", self.current_profile_id or "(默认)")
+            print("[UI DEBUG] answer_key =", self.standard_answers)
+            print("[UI DEBUG] template =", self.grader.template_w, self.grader.template_h)
+            print("[UI DEBUG] Q1 ROI =", self.grader.questions[0]["options"])
+
             self.detect_result = self.grader.detect_answers(self.student_image_path)
             sa = self.detect_result["questions"]
             self.grade_result = self.grader.grade(sa, self.standard_answers)
@@ -1372,6 +1951,22 @@ class MainWindow(QWidget):
         self._clear_batch_table()
         self.batch_table.setVisible(True)
 
+        # 使用 profile 配置（如有）或默认配置，创建干净 OMRGrader
+        import inspect
+        config_path = self._get_grader_config_path()
+        self.grader = OMRGrader(config_path)
+
+        # 同步 valid_options
+        cfg_labels = self.grader.config.get("option_labels", ["A", "B", "C", "D"])
+        self.valid_options = list(cfg_labels)
+
+        print("[UI BATCH DEBUG] OMRGrader file =", inspect.getfile(OMRGrader))
+        print("[UI BATCH DEBUG] config_path =", config_path)
+        print("[UI BATCH DEBUG] profile_id =", self.current_profile_id or "(默认)")
+        print("[UI BATCH DEBUG] answer_key =", self.standard_answers)
+        print("[UI BATCH DEBUG] template =", self.grader.template_w, self.grader.template_h)
+        print("[UI BATCH DEBUG] Q1 ROI =", self.grader.questions[0]["options"])
+
         total = len(self.batch_student_image_paths)
         sc, fc = 0, 0
         for idx, ip in enumerate(self.batch_student_image_paths, 1):
@@ -1389,12 +1984,21 @@ class MainWindow(QWidget):
 
         self.batch_status_label.setText(f"批量阅卷完成：共 {total} 张，成功 {sc} 张，失败 {fc} 张")
         self._set_batch_buttons_enabled(True)
+        self._update_export_buttons_status()
         self.btn_start_batch.setText("开始批量阅卷")
 
     def _append_batch_result_row(self, idx, fp, status, gr=None, error_message=""):
         row = self.batch_table.rowCount()
         self.batch_table.insertRow(row)
         fn = os.path.basename(fp)
+
+        # 同时记录到 batch_results 供导出使用
+        row_data = {
+            "序号": idx,
+            "文件名": fn,
+            "识别状态": status,
+        }
+
         self._set_cell(row, self.COL_INDEX, str(idx))
         self._set_cell(row, self.COL_FILENAME, fn)
         it = QTableWidgetItem(status)
@@ -1407,10 +2011,24 @@ class MainWindow(QWidget):
             self._set_cell(row, self.COL_WRONG, self._fmt(gr.get("wrong_questions", [])))
             self._set_cell(row, self.COL_REVIEW, self._fmt(gr.get("review_questions", [])))
             self._set_cell(row, self.COL_ERROR, "")
+            row_data["得分"] = gr["score"]
+            row_data["正确题数"] = gr["correct"]
+            row_data["总题数"] = gr["total"]
+            row_data["错题"] = self._fmt(gr.get("wrong_questions", []))
+            row_data["需复核"] = self._fmt(gr.get("review_questions", []))
+            row_data["错误信息"] = ""
         else:
             for c in (self.COL_SCORE, self.COL_CORRECT, self.COL_TOTAL, self.COL_WRONG, self.COL_REVIEW):
                 self._set_cell(row, c, "-")
             self._set_cell(row, self.COL_ERROR, error_message)
+            row_data["得分"] = "-"
+            row_data["正确题数"] = "-"
+            row_data["总题数"] = "-"
+            row_data["错题"] = "-"
+            row_data["需复核"] = "-"
+            row_data["错误信息"] = error_message
+
+        self.batch_results.append(row_data)
 
     def _set_cell(self, r, c, t):
         it = QTableWidgetItem(t); it.setTextAlignment(Qt.AlignCenter)
@@ -1418,6 +2036,8 @@ class MainWindow(QWidget):
 
     def _clear_batch_table(self):
         self.batch_table.setRowCount(0); self.batch_table.setVisible(False)
+        self.batch_results = []
+        self._update_export_buttons_status()
 
     def _update_batch_status(self):
         n = len(self.batch_student_image_paths)
@@ -1431,11 +2051,78 @@ class MainWindow(QWidget):
         self.btn_clear_batch.setEnabled(e)
         self.btn_start_batch.setEnabled(e)
 
+    # ==================== 导出功能 ====================
+
+    def _update_export_buttons_status(self):
+        """根据 batch_results 是否有数据，控制导出按钮的启用/禁用状态。"""
+        has_results = len(self.batch_results) > 0
+        self.btn_export_excel.setEnabled(has_results)
+        self.btn_export_csv.setEnabled(has_results)
+
+    def _on_export_excel(self):
+        """导出 Excel 按钮回调。"""
+        if not self.batch_results:
+            QMessageBox.warning(self, "提示", "暂无批量阅卷结果，请先进行批量阅卷。")
+            return
+
+        default_dir = ensure_results_dir()
+        default_path = os.path.join(default_dir, "阅卷结果.xlsx")
+
+        save_path, _ = QFileDialog.getSaveFileName(
+            self, "导出 Excel", default_path,
+            "Excel 文件 (*.xlsx)",
+        )
+        if not save_path:
+            return
+
+        try:
+            export_results_to_excel(self.batch_results, save_path)
+            fname = os.path.basename(save_path)
+            QMessageBox.information(self, "导出成功", f"Excel 导出成功：{fname}")
+        except Exception as e:
+            QMessageBox.critical(self, "导出失败", f"导出 Excel 时出错：\n{str(e)}")
+
+    def _on_export_csv(self):
+        """导出 CSV 按钮回调。"""
+        if not self.batch_results:
+            QMessageBox.warning(self, "提示", "暂无批量阅卷结果，请先进行批量阅卷。")
+            return
+
+        default_dir = ensure_results_dir()
+        default_path = os.path.join(default_dir, "阅卷结果.csv")
+
+        save_path, _ = QFileDialog.getSaveFileName(
+            self, "导出 CSV", default_path,
+            "CSV 文件 (*.csv)",
+        )
+        if not save_path:
+            return
+
+        try:
+            export_results_to_csv(self.batch_results, save_path)
+            fname = os.path.basename(save_path)
+            QMessageBox.information(self, "导出成功", f"CSV 导出成功：{fname}")
+        except Exception as e:
+            QMessageBox.critical(self, "导出失败", f"导出 CSV 时出错：\n{str(e)}")
+
     @staticmethod
     def _fmt(vals):
         return ", ".join(str(v) for v in sorted(vals)) if vals else "无"
 
     # ==================== 辅助 ====================
+
+    def _get_grader_config_path(self) -> str:
+        """获取当前应使用的 OMRGrader 配置路径。
+
+        优先级:
+            1. 已选 profile 的 template_config.json
+            2. 默认 config/template_config.json（演示配置）
+        """
+        if self.current_profile_id and self.current_profile_config_path:
+            if os.path.exists(self.current_profile_config_path):
+                return self.current_profile_config_path
+        return resource_path(os.path.join("config", "template_config.json"))
+
     def _update_grade_button(self):
         ready = (
             self.standard_answers is not None
