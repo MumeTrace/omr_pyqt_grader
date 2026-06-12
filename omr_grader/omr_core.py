@@ -41,6 +41,17 @@ class OMRGrader:
         self.template_w = self.config["template"]["width"]
         self.template_h = self.config["template"]["height"]
         self.questions = self.config["questions"]
+        self.question_options = {
+            q["id"]: list(q.get("options", {}).keys())
+            for q in self.questions
+        }
+
+        # 题目类型: {q_id: "single"|"multiple"}，默认全部 single
+        raw_types = self.config.get("question_types", {})
+        self.question_types = {}
+        for q in self.questions:
+            qid = q["id"]
+            self.question_types[qid] = raw_types.get(str(qid), raw_types.get(qid, "single"))
 
         # 模板四个角的标准坐标（用于透视变换的目标点）
         cm = self.config.get("corner_markers", {})
@@ -75,6 +86,16 @@ class OMRGrader:
         self.template_w = self.config["template"]["width"]
         self.template_h = self.config["template"]["height"]
         self.questions = self.config["questions"]
+        self.question_options = {
+            q["id"]: list(q.get("options", {}).keys())
+            for q in self.questions
+        }
+
+        raw_types = self.config.get("question_types", {})
+        self.question_types = {}
+        for q in self.questions:
+            qid = q["id"]
+            self.question_types[qid] = raw_types.get(str(qid), raw_types.get(qid, "single"))
 
         cm = self.config.get("corner_markers", {})
         self.template_corners = np.array([
@@ -354,18 +375,20 @@ class OMRGrader:
 
     # ==================== 答题判定 ====================
 
-    def _determine_answer(self, ratios: dict, details: dict) -> dict:
+    def _determine_answer(self, ratios: dict, details: dict,
+                          question_type: str = "single") -> dict:
         """根据四个选项的 fill_score 判定最终答案。
 
-        判定规则:
-            - 全部 fill_score < FILL_THRESHOLD  → UNANSWERED（未填涂）
-            - 超过阈值的选项超过 1 个           → MULTI（多选）
-            - 最大值与次大值差值 < UNCERTAIN_GAP → UNCERTAIN（不确定）
-            - 否则                                → OK（确定）
+        单选规则 (question_type="single"):
+            - 全部 fill_score < FILL_THRESHOLD  → UNANSWERED
+            - 超过阈值的选项 ≥ 2 个            → MULTI（异常）
+            - 仅 1 个达标，gap < UNCERTAIN_GAP → UNCERTAIN
+            - 仅 1 个达标，gap ≥ UNCERTAIN_GAP → OK
 
-        参数:
-            ratios: {选项名: fill_score 值}
-            details: {选项名: _analyze_fill 返回值}（保留兼容，未使用）
+        多选规则 (question_type="multiple"):
+            - 全部 fill_score < FILL_THRESHOLD  → UNANSWERED
+            - ≥ 1 个达标 → OK，answer = 达标选项拼接（如 "AC"）
+            - 多选不做 UNCERTAIN 判定（避免误判）
 
         返回:
             dict: {answer, confidence, flag, filled_options, ratios}
@@ -397,7 +420,23 @@ class OMRGrader:
                 "ratios": {o: round(float(v), 3) for o, v in ratios.items()},
             }
 
-        # 情况 2: 多选
+        # ---- 多选模式 ----
+        if question_type == "multiple":
+            # 多个填涂是多选题的正常状态
+            answer_str = "".join(
+                sorted(opts[i] for i in range(len(opts)) if vals[i] >= self.FILL_THRESHOLD)
+            )
+            confidence = min(1.0, max_val / 0.60)
+            return {
+                "answer": answer_str,
+                "confidence": round(float(confidence), 2),
+                "flag": "OK",
+                "filled_options": filled,
+                "ratios": {o: round(float(v), 3) for o, v in ratios.items()},
+            }
+
+        # ---- 单选模式 ----
+        # 情况 2: 多选（异常）
         if len(filled) > 1:
             return {
                 "answer": "MULTI",
@@ -411,7 +450,6 @@ class OMRGrader:
         gap = max_val - second_val
 
         if gap < self.UNCERTAIN_GAP:
-            # 最大值不够突出，标记为不确定
             confidence = max(0.0, gap / self.UNCERTAIN_GAP)
             return {
                 "answer": sorted_opts[0],
@@ -511,7 +549,8 @@ class OMRGrader:
                 option_ratios[opt_name] = fill_info["fill_score"]
                 option_details[opt_name] = fill_info
 
-            answer_info = self._determine_answer(option_ratios, option_details)
+            q_type = self.question_types.get(q_id, "single")
+            answer_info = self._determine_answer(option_ratios, option_details, q_type)
             questions_result[q_id] = answer_info
 
             if DEBUG_OMR:
@@ -577,18 +616,16 @@ class OMRGrader:
     def grade(self, student_answers: dict, standard_answers: dict) -> dict:
         """将学生答案与标准答案比对评分。
 
+        支持单选和多选题:
+            - 单选: 学生 answer 与标准 answer 字符串完全相等
+            - 多选: 将 answer 字符串拆为集合，比较集合相等（忽略顺序）
+
         参数:
             student_answers: detect_answers() 返回的 questions 字典
-            standard_answers: {题号: 正确选项}，如 {1: "A", 2: "C", ...}
+            standard_answers: {题号: 正确选项}，如 {1: "A", 2: "AC", ...}
 
         返回:
-            dict: {
-                "score": 得分(百分制整数),
-                "correct": 正确题数,
-                "total": 总题数,
-                "wrong_questions": [错题题号列表],
-                "review_questions": [需复核题号列表],
-            }
+            dict: score, correct, total, wrong_questions, review_questions
         """
         total = len(standard_answers)
         correct = 0
@@ -601,14 +638,40 @@ class OMRGrader:
                 continue
 
             info = student_answers[q_id]
-            student_ans = info["answer"]
+            student_ans = info.get("answer", "?")
+            flag = info.get("flag", "ERROR")
+            q_type = self.question_types.get(q_id, "single")
+            valid_opts = set(self.question_options.get(q_id, []))
+            std_set = set(str(std_ans))
+            effective_multiple = q_type == "multiple" or len(std_set) > 1
 
-            if student_ans == std_ans and info["flag"] == "OK":
-                correct += 1
-            else:
+            if valid_opts and not std_set.issubset(valid_opts):
                 wrong_qs.append(q_id)
+                review_qs.append(q_id)
+                continue
 
-            if info["flag"] in ("UNCERTAIN", "MULTI", "UNANSWERED"):
+            if effective_multiple:
+                # 多选: 比较集合。若模板题型误设为 single，detect_answers
+                # 会把多涂标为 MULTI，此时仍可用 filled_options 判分。
+                filled_options = info.get("filled_options", [])
+                if filled_options:
+                    stu_set = set(str(o) for o in filled_options)
+                elif flag == "OK":
+                    stu_set = set(str(student_ans))
+                else:
+                    stu_set = set()
+                if stu_set == std_set and flag in ("OK", "MULTI"):
+                    correct += 1
+                else:
+                    wrong_qs.append(q_id)
+            else:
+                # 单选: 字符串比较
+                if student_ans == std_ans and flag == "OK":
+                    correct += 1
+                else:
+                    wrong_qs.append(q_id)
+
+            if flag in ("UNCERTAIN", "UNANSWERED") or (flag == "MULTI" and not effective_multiple):
                 review_qs.append(q_id)
 
         score = round(correct / total * 100) if total > 0 else 0

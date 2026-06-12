@@ -248,6 +248,8 @@ class TemplateCalibrationDialog(QDialog):
         "A-D 四选项": ["A", "B", "C", "D"],
         "A-E 五选项": ["A", "B", "C", "D", "E"],
         "A-F 六选项": ["A", "B", "C", "D", "E", "F"],
+        "A-G 七选项": ["A", "B", "C", "D", "E", "F", "G"],
+        "A-H 八选项": ["A", "B", "C", "D", "E", "F", "G", "H"],
     }
 
     def __init__(self, parent=None):
@@ -325,10 +327,36 @@ class TemplateCalibrationDialog(QDialog):
         shape_layout_row.addSpacing(16)
         shape_layout_row.addWidget(QLabel("排列方式:"))
         self.combo_layout = QComboBox()
-        self.combo_layout.addItems(["单列纵向", "双列纵向", "多列网格"])
+        self.combo_layout.addItems(["自动识别", "单列纵向", "双列纵向", "三列纵向"])
         shape_layout_row.addWidget(self.combo_layout)
         shape_layout_row.addStretch()
         main_layout.addLayout(shape_layout_row)
+
+        # 题型设置
+        qtype_row = QHBoxLayout()
+        qtype_row.addWidget(QLabel("题型:"))
+        self.combo_qtype_mode = QComboBox()
+        self.combo_qtype_mode.addItems(["全部单选", "全部多选", "范围设置"])
+        self.combo_qtype_mode.currentTextChanged.connect(self._on_qtype_mode_changed)
+        qtype_row.addWidget(self.combo_qtype_mode)
+        qtype_row.addStretch()
+        main_layout.addLayout(qtype_row)
+
+        # 范围设置容器（默认隐藏）
+        self._qtype_range_rows = []  # 每项: (from_spin, to_spin, type_combo, del_btn)
+        self._qtype_range_container = QWidget()
+        self._qtype_range_container.setVisible(False)
+        range_v = QVBoxLayout(self._qtype_range_container)
+        range_v.setContentsMargins(0, 4, 0, 0)
+        range_v.setSpacing(4)
+        self._qtype_range_list = QVBoxLayout()
+        self._qtype_range_list.setSpacing(3)
+        range_v.addLayout(self._qtype_range_list)
+        btn_add = QPushButton("+ 添加范围")
+        btn_add.setObjectName("secondaryBtn")
+        btn_add.clicked.connect(self._on_add_qtype_range)
+        range_v.addWidget(btn_add)
+        main_layout.addWidget(self._qtype_range_container)
 
         # 操作按钮行
         btn_row = QHBoxLayout()
@@ -631,6 +659,87 @@ class TemplateCalibrationDialog(QDialog):
     def _on_option_type_changed(self, text: str):
         self.input_custom_options.setVisible(text == "自定义")
 
+    def _on_qtype_mode_changed(self, text: str):
+        self._qtype_range_container.setVisible(text == "范围设置")
+
+    def _on_add_qtype_range(self):
+        """添加一行范围设置: [从] ~ [到] [单选/多选] [删除]"""
+        from PyQt5.QtWidgets import QSpacerItem, QSizePolicy
+        row = QHBoxLayout()
+        row.setSpacing(4)
+        row.addWidget(QLabel("从"))
+        sp_from = QSpinBox()
+        sp_from.setRange(1, 200)
+        sp_from.setValue(1)
+        sp_from.setMaximumWidth(60)
+        row.addWidget(sp_from)
+        row.addWidget(QLabel("至"))
+        sp_to = QSpinBox()
+        sp_to.setRange(1, 200)
+        sp_to.setValue(1)
+        sp_to.setMaximumWidth(60)
+        row.addWidget(sp_to)
+        combo = QComboBox()
+        combo.addItems(["单选", "多选"])
+        row.addWidget(combo)
+        btn_del = QPushButton("×")
+        btn_del.setMaximumWidth(28)
+        btn_del.setObjectName("dangerBtn")
+        btn_del.clicked.connect(lambda checked, r=row: self._on_del_qtype_range(r))
+        row.addWidget(btn_del)
+        row.addStretch()
+        self._qtype_range_list.addLayout(row)
+        self._qtype_range_rows.append((sp_from, sp_to, combo, row, btn_del))
+
+    def _on_del_qtype_range(self, row_layout):
+        """删除一行范围设置。"""
+        for i, (s1, s2, cb, rl, _) in enumerate(self._qtype_range_rows):
+            if rl is row_layout:
+                # 清除 layout 中所有 widget
+                while rl.count():
+                    item = rl.takeAt(0)
+                    w = item.widget()
+                    if w:
+                        w.deleteLater()
+                    elif item.layout():
+                        self._clear_layout(item.layout())
+                self._qtype_range_list.removeItem(rl)
+                self._qtype_range_rows.pop(i)
+                break
+
+    @staticmethod
+    def _clear_layout(layout):
+        while layout.count():
+            item = layout.takeAt(0)
+            w = item.widget()
+            if w: w.deleteLater()
+            elif item.layout(): TemplateCalibrationDialog._clear_layout(item.layout())
+
+    def _build_question_types(self, q_count: int) -> dict:
+        """根据当前题型设置生成 question_types dict。
+
+        全部单选 → 全部 "single"
+        全部多选 → 全部 "multiple"
+        范围设置 → 按每行 [从, 至, 单选/多选] 叠加
+        """
+        mode = self.combo_qtype_mode.currentText()
+        result = {}
+        if mode == "全部多选":
+            for q_id in range(1, q_count + 1):
+                result[str(q_id)] = "multiple"
+        elif mode == "范围设置":
+            for sp_from, sp_to, combo, _, _ in self._qtype_range_rows:
+                a = sp_from.value()
+                b = sp_to.value()
+                if a > b:
+                    a, b = b, a
+                a = max(1, a)
+                b = min(b, q_count)
+                qtype = "multiple" if combo.currentText() == "多选" else "single"
+                for q_id in range(a, b + 1):
+                    result[str(q_id)] = qtype
+        return result
+
     def _get_valid_options(self) -> Optional[List[str]]:
         combo_text = self.combo_options.currentText()
         if combo_text in self.PRESET_OPTIONS:
@@ -713,10 +822,25 @@ class TemplateCalibrationDialog(QDialog):
             return
 
         self.detected_config = config
-        # 注入 profile_name
+        # 注入 profile_name + question_types
         name = self.input_name.text().strip()
         if name:
             self.detected_config["profile_name"] = name
+        self.detected_config["question_types"] = self._build_question_types(q_count)
+
+        # 如果是自动识别，更新 UI 中的排列方式显示
+        detected = config.get("layout_mode", "")
+        layout_map = {
+            "single_column": "单列纵向",
+            "double_column": "双列纵向",
+            "triple_column": "三列纵向",
+        }
+        if detected and self.combo_layout.currentText() == "自动识别":
+            display = layout_map.get(detected, detected)
+            if display in ["单列纵向", "双列纵向", "三列纵向"]:
+                idx = self.combo_layout.findText(display)
+                if idx >= 0:
+                    self.combo_layout.setCurrentIndex(idx)
 
         # 保存模板原图供编辑使用
         self.template_img = img = self.calibrator.load_image(
@@ -732,7 +856,7 @@ class TemplateCalibrationDialog(QDialog):
         total = q_count * len(valid_opts)
         detected = sum(len(q["options"]) for q in config.get("questions", []))
         self.detect_status.setText(
-            f"检测成功！期望 {total} 个选项框，已检测 {detected} 个。"
+            f"检测成功！共 {q_count} 题，已检测 {detected} 个选项框。"
             " 点击预览图可选中编辑。"
         )
 
@@ -752,23 +876,27 @@ class TemplateCalibrationDialog(QDialog):
         # --- 校验完整性 ---
         option_labels = self.detected_config.get("option_labels", [])
         q_count = self.detected_config.get("question_count", 0)
+        option_set = set(option_labels)
         missing = []
+        total_rois = 0
         for q_id in range(1, q_count + 1):
             found = False
             for q in self.detected_config.get("questions", []):
                 if q["id"] == q_id:
                     found = True
-                    for opt in option_labels:
-                        if opt not in q["options"]:
-                            missing.append(f"  第 {q_id} 题 缺少选项 {opt}")
+                    q_options = q.get("options", {})
+                    if len(q_options) < 2:
+                        missing.append(f"  第 {q_id} 题 选项数量少于 2 个")
                     # 校验 ROI 有效性
-                    for opt, roi in q["options"].items():
+                    for opt, roi in q_options.items():
+                        if option_set and opt not in option_set:
+                            missing.append(f"  第 {q_id} 题 {opt} 不在选项全集中")
                         if not (roi.get("w", 0) > 0 and roi.get("h", 0) > 0):
                             missing.append(f"  第 {q_id} 题 {opt} ROI 尺寸无效")
+                    total_rois += len(q_options)
                     break
             if not found:
-                for opt in option_labels:
-                    missing.append(f"  第 {q_id} 题 缺少选项 {opt}")
+                missing.append(f"  第 {q_id} 题 缺少选项坐标")
 
         if missing:
             QMessageBox.warning(
@@ -782,7 +910,8 @@ class TemplateCalibrationDialog(QDialog):
 
         reply = QMessageBox.question(
             self, "确认保存",
-            f"共 {q_count} 题 × {len(option_labels)} 选项 = {q_count * len(option_labels)} 个 ROI。\n\n"
+            f"共 {q_count} 题，检测到 {total_rois} 个 ROI。\n"
+            f"选项全集：{'、'.join(option_labels)}。\n\n"
             "确认无误后点击「是」保存配置。",
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
         )
@@ -1591,19 +1720,26 @@ class MainWindow(QWidget):
             return
 
         missing_map = {}
+        invalid_map = {}
+        valid_set = set(self.valid_options)
         for q_cfg in self.grader.questions:
             q_id = q_cfg["id"]
             cfg_opts = set(q_cfg["options"].keys())
-            missing = [o for o in self.valid_options if o not in cfg_opts]
-            if missing: missing_map[q_id] = missing
+            if len(cfg_opts) < 2:
+                missing_map[q_id] = ["至少2个选项"]
+            invalid = sorted(o for o in cfg_opts if o not in valid_set)
+            if invalid:
+                invalid_map[q_id] = invalid
 
-        if missing_map:
+        if missing_map or invalid_map:
             self.template_options_valid = False
             lines = ["当前模板配置与选项设置不匹配。",
                       f"当前选项设置：{'、'.join(self.valid_options)}",
-                      "以下题目缺少选项坐标："]
+                      "以下题目需要检查："]
             for q_id, missed in missing_map.items():
-                lines.append(f"  第 {q_id} 题缺少：{'、'.join(missed)}")
+                lines.append(f"  第 {q_id} 题：{'、'.join(missed)}")
+            for q_id, invalid in invalid_map.items():
+                lines.append(f"  第 {q_id} 题存在非法选项：{'、'.join(invalid)}")
             lines.append("请更换模板，或调整选项设置。")
             self.option_validate_label.setText("\n".join(lines))
         else:
@@ -1619,6 +1755,23 @@ class MainWindow(QWidget):
             self.standard_answers = parse_answer(text, self.valid_options)
         except ValueError as e:
             QMessageBox.warning(self, "答案格式错误", str(e)); return
+        invalid = []
+        question_options = {
+            q["id"]: set(q.get("options", {}).keys())
+            for q in getattr(self.grader, "questions", [])
+        }
+        for q_id, ans in self.standard_answers.items():
+            valid = question_options.get(q_id)
+            if valid and not set(str(ans)).issubset(valid):
+                invalid.append(f"第 {q_id} 题不包含选项 {''.join(sorted(set(str(ans)) - valid))}")
+        if invalid:
+            QMessageBox.warning(
+                self, "答案与模板不匹配",
+                "\n".join(invalid[:12])
+                + ("\n..." if len(invalid) > 12 else "")
+            )
+            self.standard_answers = None
+            return
         total = len(self.standard_answers)
         answers_str = " ".join(f"{q}:{a}" for q, a in self.standard_answers.items())
         self.answer_parsed_label.setText(f"已解析答案 ({total}题): {answers_str}")
@@ -1777,13 +1930,34 @@ class MainWindow(QWidget):
             # 收集正常 / 异常题目
             answer_key = {}
             abnormal = []
+            question_options = {
+                q["id"]: set(q.get("options", {}).keys())
+                for q in grader.questions
+            }
             for q_id in sorted(questions.keys()):
                 info = questions[q_id]
                 flag = info.get("flag", "UNANSWERED")
                 ans = info.get("answer", "?")
-                # 只有 flag=OK 且 answer 是有效选项才接受
-                if flag == "OK" and isinstance(ans, str) and len(ans) == 1 and "A" <= ans <= "Z":
-                    answer_key[q_id] = ans
+                valid_set = question_options.get(q_id, set(
+                    grader.config.get("option_labels", ["A", "B", "C", "D"])
+                ))
+                filled = info.get("filled_options", [])
+                ans_ok = (
+                    flag == "OK"
+                    and isinstance(ans, str)
+                    and len(ans) >= 1
+                    and all(ch in valid_set for ch in ans)
+                )
+                multi_ok = (
+                    flag == "MULTI"
+                    and isinstance(filled, list)
+                    and len(filled) >= 2
+                    and all(ch in valid_set for ch in filled)
+                )
+                if ans_ok:
+                    answer_key[q_id] = "".join(sorted(ans))
+                elif multi_ok:
+                    answer_key[q_id] = "".join(sorted(filled))
                 else:
                     reason_map = {
                         "UNANSWERED": "未填涂",
@@ -1806,7 +1980,16 @@ class MainWindow(QWidget):
 
                 # 已识别正常题填入输入框供参考
                 if answer_key:
-                    answer_str = "".join(answer_key.get(q_id, "?") for q_id in sorted(expected_ids))
+                    # 有异常但也填入正常题供参考
+                    has_multi2 = any(len(str(v)) > 1 for v in answer_key.values())
+                    if has_multi2:
+                        answer_str = ",".join(
+                            answer_key.get(q_id, "?") for q_id in sorted(expected_ids)
+                        )
+                    else:
+                        answer_str = "".join(
+                            answer_key.get(q_id, "?") for q_id in sorted(expected_ids)
+                        )
                     self.answer_input.setText(answer_str)
 
                 # 显示标注图便于检查
@@ -1816,8 +1999,16 @@ class MainWindow(QWidget):
                     self.image_hint.setText("标准答案卡识别结果 (有异常)")
                     self._show_image(annotated)
             else:
-                # 全部正常
-                answer_str = "".join(answer_key[q_id] for q_id in sorted(expected_ids))
+                # 全部正常：多选答案用逗号分隔
+                has_multi = any(len(str(v)) > 1 for v in answer_key.values())
+                if has_multi:
+                    answer_str = ",".join(
+                        answer_key[q_id] for q_id in sorted(expected_ids)
+                    )
+                else:
+                    answer_str = "".join(
+                        answer_key[q_id] for q_id in sorted(expected_ids)
+                    )
                 self.answer_input.setText(answer_str)
 
                 # 同步 valid_options（确保解析一致）

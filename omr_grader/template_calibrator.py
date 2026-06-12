@@ -432,6 +432,740 @@ class TemplateCalibrator:
 
         return candidates, stats
 
+    # ==================== 单块网格拟合（内部复用） ====================
+
+    @staticmethod
+    def _cluster_candidates_1d(
+        candidates: List[dict], axis: str, tolerance: float
+    ) -> List[dict]:
+        """按 x/y 坐标把候选点聚成窄带。"""
+        key = "cx" if axis == "x" else "cy"
+        if not candidates:
+            return []
+
+        groups = []
+        for cand in sorted(candidates, key=lambda c: c[key]):
+            value = float(cand[key])
+            if not groups or abs(value - groups[-1]["center"]) > tolerance:
+                groups.append({"center": value, "items": [cand]})
+            else:
+                groups[-1]["items"].append(cand)
+                groups[-1]["center"] = float(
+                    np.median([c[key] for c in groups[-1]["items"]])
+                )
+
+        for group in groups:
+            group["count"] = len(group["items"])
+        return groups
+
+    @staticmethod
+    def _question_counts_by_block(question_count: int, block_count: int) -> List[int]:
+        base = question_count // block_count
+        remainder = question_count % block_count
+        return [base + (1 if i < remainder else 0) for i in range(block_count)]
+
+    def _find_option_column_runs(
+        self,
+        candidates: List[dict],
+        question_count: int,
+        option_labels: List[str],
+        img_w: int,
+        block_count: int,
+    ) -> Tuple[Optional[List[dict]], dict]:
+        """从所有 x 窄带中选择最像选项列的连续列组。
+
+        题号里的 0、标题里的圆形字母也可能被 Hough 识别出来。这里不直接
+        kmeans 到 block_count，而是先找“连续 n 个、间距稳定、每列数量够”的
+        列组，再组合成 1/2/3/... 个题块。
+        """
+        n_cols = len(option_labels)
+        block_q_counts = self._question_counts_by_block(question_count, block_count)
+        avg_w = float(np.mean([c["w"] for c in candidates])) if candidates else 40.0
+        x_group_tol = max(avg_w * 0.75, img_w * 0.008)
+        x_groups = self._cluster_candidates_1d(candidates, "x", x_group_tol)
+        debug = {
+            "x_group_count": len(x_groups),
+            "x_group_centers": [round(float(g["center"]), 1) for g in x_groups],
+            "x_group_counts": [int(g["count"]) for g in x_groups],
+        }
+
+        if len(x_groups) < n_cols * block_count:
+            debug["error"] = "x 方向候选列不足"
+            return None, debug
+
+        runs_by_block = []
+        for bi, rows in enumerate(block_q_counts):
+            min_count = max(2, int(np.ceil(rows * 0.55)))
+            runs = []
+            for start in range(0, len(x_groups) - n_cols + 1):
+                run = x_groups[start:start + n_cols]
+                centers = np.array([g["center"] for g in run], dtype=np.float64)
+                gaps = np.diff(centers)
+                if len(gaps) == 0:
+                    continue
+                median_gap = float(np.median(gaps))
+                if median_gap < avg_w * 0.9:
+                    continue
+                counts = [int(g["count"]) for g in run]
+                enough = sum(1 for c in counts if c >= min_count)
+                if enough < n_cols:
+                    continue
+                gap_std = float(np.std(gaps))
+                count_score = sum(min(c, rows) for c in counts)
+                extra_penalty = sum(max(0, c - rows) for c in counts) * 8.0
+                score = count_score * 100.0 - gap_std * 120.0 - extra_penalty
+                runs.append({
+                    "block_index": bi,
+                    "start": start,
+                    "end": start + n_cols - 1,
+                    "groups": run,
+                    "centers": centers,
+                    "score": score,
+                    "gap_std": gap_std,
+                    "counts": counts,
+                })
+            runs.sort(key=lambda r: r["score"], reverse=True)
+            runs_by_block.append(runs[:12])
+
+        if any(not runs for runs in runs_by_block):
+            debug["error"] = "没有找到足够稳定的选项列组"
+            return None, debug
+
+        best_combo = None
+        best_score = -float("inf")
+
+        def search(depth: int, chosen: List[dict]):
+            nonlocal best_combo, best_score
+            if depth == block_count:
+                ordered = sorted(chosen, key=lambda r: float(r["centers"][0]))
+                used = set()
+                for r in ordered:
+                    idxs = set(range(r["start"], r["end"] + 1))
+                    if used & idxs:
+                        return
+                    used |= idxs
+                score = sum(r["score"] for r in ordered)
+                for left, right in zip(ordered, ordered[1:]):
+                    gap = float(right["centers"][0] - left["centers"][-1])
+                    score += min(gap, img_w * 0.2) * 0.2
+                if score > best_score:
+                    best_score = score
+                    best_combo = ordered
+                return
+
+            for run in runs_by_block[depth]:
+                search(depth + 1, chosen + [run])
+
+        search(0, [])
+        if best_combo is None:
+            debug["error"] = "选项列组互相重叠，无法组成布局"
+            return None, debug
+
+        debug["chosen_column_runs"] = [
+            {
+                "centers": [round(float(v), 1) for v in r["centers"]],
+                "counts": r["counts"],
+                "score": round(float(r["score"]), 1),
+            }
+            for r in best_combo
+        ]
+        return best_combo, debug
+
+    def _build_questions_from_rows(
+        self,
+        rows: List[dict],
+        option_labels: List[str],
+        img_w: int,
+        img_h: int,
+        start_qid: int,
+    ) -> List[dict]:
+        questions = []
+        for ri, row in enumerate(rows):
+            q_id = start_qid + ri
+            opts = {}
+            for ci, cand in enumerate(row["cells"]):
+                opt_label = option_labels[ci]
+                r = cand.get("r", max(cand["w"], cand["h"]) / 2.0)
+                cx, cy = cand["cx"], cand["cy"]
+                half = int(r + max(4, int(r * self.ROI_PADDING_RATIO)))
+                x = max(0, int(cx - half))
+                y = max(0, int(cy - half))
+                opts[opt_label] = {
+                    "x": x,
+                    "y": y,
+                    "w": min(half * 2, img_w - x),
+                    "h": min(half * 2, img_h - y),
+                }
+            questions.append({"id": q_id, "options": opts})
+        return questions
+
+    def _fit_block_with_columns(
+        self,
+        candidates: List[dict],
+        col_centers: np.ndarray,
+        question_count: int,
+        option_labels: List[str],
+        img_w: int,
+        img_h: int,
+        start_qid: int = 1,
+    ) -> Tuple[Optional[List[dict]], float, int, int]:
+        n_cols = len(option_labels)
+        expected_total = question_count * n_cols
+        if len(candidates) < expected_total:
+            return None, float("inf"), 0, expected_total
+
+        avg_w = float(np.mean([c["w"] for c in candidates])) if candidates else 40.0
+        avg_h = float(np.mean([c["h"] for c in candidates])) if candidates else 40.0
+        x_tol = max(avg_w * 1.15, img_w * 0.012)
+        y_tol = max(avg_h * 0.85, img_h * 0.006)
+
+        filtered = [
+            c for c in candidates
+            if float(np.min(np.abs(col_centers - c["cx"]))) <= x_tol
+        ]
+        if len(filtered) < expected_total:
+            return None, float("inf"), len(filtered), expected_total
+
+        y_groups = self._cluster_candidates_1d(filtered, "y", y_tol)
+        row_candidates = []
+        for group in y_groups:
+            cells = []
+            row_error = 0.0
+            for cx in col_centers:
+                best = None
+                best_dx = float("inf")
+                for cand in group["items"]:
+                    dx = abs(float(cand["cx"]) - float(cx))
+                    if dx < best_dx:
+                        best = cand
+                        best_dx = dx
+                if best is None or best_dx > x_tol:
+                    cells = []
+                    break
+                cells.append(best)
+                row_error += best_dx
+            if len(cells) == n_cols:
+                row_candidates.append({
+                    "cy": float(np.median([c["cy"] for c in cells])),
+                    "cells": cells,
+                    "error": row_error,
+                })
+
+        row_candidates.sort(key=lambda r: r["cy"])
+        best_rows = None
+        best_error = float("inf")
+
+        if len(row_candidates) >= question_count:
+            for start in range(0, len(row_candidates) - question_count + 1):
+                rows = row_candidates[start:start + question_count]
+                ys = np.array([r["cy"] for r in rows], dtype=np.float64)
+                gaps = np.diff(ys)
+                if len(gaps):
+                    median_gap = float(np.median(gaps))
+                    if median_gap < avg_h * 1.2:
+                        continue
+                    regularity = float(np.std(gaps))
+                else:
+                    regularity = 0.0
+                total_error = sum(r["error"] for r in rows) + regularity * 10.0
+                if total_error < best_error:
+                    best_error = total_error
+                    best_rows = rows
+
+        if best_rows is None:
+            return None, float("inf"), len(row_candidates) * n_cols, expected_total
+
+        questions = self._build_questions_from_rows(
+            best_rows, option_labels, img_w, img_h, start_qid
+        )
+        return questions, best_error, expected_total, expected_total
+
+    def _rows_for_column_run(
+        self,
+        candidates: List[dict],
+        col_centers: np.ndarray,
+        img_w: int,
+        img_h: int,
+        min_options: int = 4,
+    ) -> Tuple[List[dict], float]:
+        """按一组选项列中心提取题目行，允许每行选项数量不同。"""
+        if not candidates or len(col_centers) < min_options:
+            return [], float("inf")
+
+        avg_w = float(np.mean([c["w"] for c in candidates]))
+        avg_h = float(np.mean([c["h"] for c in candidates]))
+        x_tol = max(avg_w * 1.15, img_w * 0.012)
+        y_tol = max(avg_h * 0.85, img_h * 0.006)
+
+        filtered = [
+            c for c in candidates
+            if float(np.min(np.abs(col_centers - c["cx"]))) <= x_tol
+        ]
+        if not filtered:
+            return [], float("inf")
+
+        y_groups = self._cluster_candidates_1d(filtered, "y", y_tol)
+        rows = []
+        for group in y_groups:
+            cells = []
+            row_error = 0.0
+            for cx in col_centers:
+                best = None
+                best_dx = float("inf")
+                for cand in group["items"]:
+                    dx = abs(float(cand["cx"]) - float(cx))
+                    if dx < best_dx:
+                        best = cand
+                        best_dx = dx
+                if best is None or best_dx > x_tol:
+                    break
+                cells.append(best)
+                row_error += best_dx
+
+            if len(cells) >= min_options:
+                cy = float(np.median([c["cy"] for c in cells]))
+                rows.append({"cy": cy, "cells": cells, "error": row_error})
+
+        rows.sort(key=lambda r: r["cy"])
+        if len(rows) >= 2:
+            gaps = np.diff(np.array([r["cy"] for r in rows], dtype=np.float64))
+            regularity = float(np.std(gaps))
+        else:
+            regularity = 0.0
+        total_error = sum(r["error"] for r in rows) + regularity * 10.0
+        return rows, total_error
+
+    def _fit_flexible_layout(
+        self,
+        candidates: List[dict],
+        question_count: int,
+        option_labels: List[str],
+        img_w: int,
+        img_h: int,
+        block_count: int,
+    ) -> Tuple[Optional[List[dict]], float, int, int]:
+        """自动拟合多题块布局，支持每题不同选项数量。
+
+        题块按 x 方向排列；每个题块内按 y 从上到下编号。每一行检测到
+        多少个连续选项圈，就给这一题生成多少个选项 ROI。
+        """
+        if question_count <= 0 or len(option_labels) < 2:
+            return None, float("inf"), 0, question_count
+
+        avg_w = float(np.mean([c["w"] for c in candidates])) if candidates else 40.0
+        x_group_tol = max(avg_w * 0.75, img_w * 0.008)
+        x_groups = self._cluster_candidates_1d(candidates, "x", x_group_tol)
+        max_cols = min(len(option_labels), max(2, len(x_groups)))
+        min_row_options = min(4, len(option_labels))
+        run_candidates = []
+
+        for col_count in range(min_row_options, max_cols + 1):
+            for start in range(0, len(x_groups) - col_count + 1):
+                run = x_groups[start:start + col_count]
+                centers = np.array([g["center"] for g in run], dtype=np.float64)
+                gaps = np.diff(centers)
+                if len(gaps) and float(np.median(gaps)) < avg_w * 0.9:
+                    continue
+                gap_std = float(np.std(gaps)) if len(gaps) else 0.0
+                rows, err = self._rows_for_column_run(
+                    candidates, centers, img_w, img_h,
+                    min_options=min_row_options,
+                )
+                if not rows:
+                    continue
+                cell_count = sum(len(r["cells"]) for r in rows)
+                avg_cells = cell_count / max(len(rows), 1)
+                fullish_rows = sum(1 for r in rows if len(r["cells"]) >= min(4, col_count))
+                score = (
+                    len(rows) * 10000.0
+                    + cell_count * 180.0
+                    + avg_cells * 500.0
+                    + fullish_rows * 300.0
+                    - err
+                    - gap_std * 150.0
+                )
+                run_candidates.append({
+                    "start": start,
+                    "end": start + col_count - 1,
+                    "centers": centers,
+                    "rows": rows,
+                    "error": err + gap_std * 10.0,
+                    "score": score,
+                    "cell_count": cell_count,
+                })
+
+        if not run_candidates:
+            return None, float("inf"), 0, question_count
+
+        run_candidates.sort(key=lambda r: r["score"], reverse=True)
+        candidate_pool = sorted(
+            run_candidates[:240],
+            key=lambda r: (int(r["start"]), int(r["end"]), -float(r["score"])),
+        )
+
+        # 有界动态规划选择不重叠题块，避免自动识别时组合搜索卡死 UI。
+        # state: (已选块数, 已覆盖题数, 最右 x 组索引) -> (score, runs)
+        states = {(0, 0, -1): (0.0, [])}
+        for run in candidate_pool:
+            row_count = len(run["rows"])
+            if row_count <= 0 or row_count > question_count:
+                continue
+            snapshot = list(states.items())
+            for (used_blocks, used_rows, last_end), (score, chosen) in snapshot:
+                if used_blocks >= block_count:
+                    continue
+                if int(run["start"]) <= last_end:
+                    continue
+                next_rows = used_rows + row_count
+                if next_rows > question_count:
+                    continue
+                next_key = (used_blocks + 1, next_rows, int(run["end"]))
+                next_score = score + float(run["score"]) + float(run["cell_count"]) * 10.0
+                old = states.get(next_key)
+                if old is None or next_score > old[0]:
+                    states[next_key] = (next_score, chosen + [run])
+
+            if len(states) > 5000:
+                # 保留每个 (块数, 题数) 下的高分状态，控制极端模板耗时。
+                grouped = {}
+                for key, value in states.items():
+                    group_key = (key[0], key[1])
+                    grouped.setdefault(group_key, []).append((key, value))
+                trimmed = {}
+                for items in grouped.values():
+                    items.sort(key=lambda item: item[1][0], reverse=True)
+                    for key, value in items[:20]:
+                        trimmed[key] = value
+                states = trimmed
+
+        best_combo = None
+        best_score = -float("inf")
+        for (used_blocks, used_rows, _), (score, chosen) in states.items():
+            if used_blocks == block_count and used_rows == question_count:
+                if score > best_score:
+                    best_score = score
+                    best_combo = chosen
+
+        if best_combo is None:
+            # 如果候选圆有少量误检，允许从行数过多的题块中截取连续行。
+            for run in candidate_pool:
+                if len(run["rows"]) >= question_count:
+                    trimmed = dict(run)
+                    trimmed["rows"] = run["rows"][:question_count]
+                    best_combo = [trimmed]
+                    break
+
+        if best_combo is None:
+            matched_rows = max((len(r["rows"]) for r in candidate_pool), default=0)
+            return None, float("inf"), matched_rows, question_count
+
+        best_combo.sort(key=lambda r: float(r["centers"][0]))
+        questions = []
+        qid = 1
+        total_error = 0.0
+        for run in best_combo:
+            total_error += float(run["error"])
+            for row in run["rows"]:
+                questions.extend(self._build_questions_from_rows(
+                    [row], option_labels, img_w, img_h, qid
+                ))
+                qid += 1
+
+        if len(questions) != question_count:
+            return None, float("inf"), len(questions), question_count
+
+        return questions, total_error, question_count, question_count
+
+    def _fit_single_block_grid(
+        self,
+        candidates: List[dict],
+        question_count: int,
+        option_labels: List[str],
+        img_w: int, img_h: int,
+        start_qid: int = 1,
+    ) -> Tuple[Optional[List[dict]], float, int, int]:
+        """对一组候选框做规则网格拟合，返回 questions 列表。
+
+        与 _fit_regular_grid_single_column 等价，但返回格式更适合多块场景。
+
+        返回: (questions_list, total_error, matched, expected)
+              失败时 questions_list=None
+        """
+        n_cols = len(option_labels)
+        n_rows = question_count
+        expected_total = n_rows * n_cols
+        min_required = n_rows * 2
+
+        if len(candidates) < min_required:
+            return None, float("inf"), len(candidates), min_required
+
+        flexible_qs, flexible_err, flexible_match, flexible_expected = (
+            self._fit_flexible_layout(
+                candidates, question_count, option_labels,
+                img_w, img_h, block_count=1,
+            )
+        )
+        if flexible_qs is not None:
+            return flexible_qs, flexible_err, flexible_match, flexible_expected
+
+        runs, _ = self._find_option_column_runs(
+            candidates, question_count, option_labels, img_w, block_count=1
+        )
+        if runs:
+            return self._fit_block_with_columns(
+                candidates, runs[0]["centers"], question_count, option_labels,
+                img_w, img_h, start_qid=start_qid,
+            )
+
+        # ---- x 列聚类 ----
+        xs = np.array([c["cx"] for c in candidates], dtype=np.float64)
+        col_centers = self._kmeans_1d(xs, n_cols)
+
+        # ---- x 容差过滤 ----
+        avg_w = float(np.mean([c["w"] for c in candidates])) if candidates else 40.0
+        avg_h = float(np.mean([c["h"] for c in candidates])) if candidates else 40.0
+        x_tol = max(avg_w * 1.2, img_w * 0.025)
+        filtered = [c for c in candidates
+                    if float(np.min(np.abs(col_centers - c["cx"]))) <= x_tol]
+
+        # ---- y 间隙去离群 ----
+        if len(filtered) > expected_total:
+            all_ys = np.array([c["cy"] for c in filtered])
+            sy = np.sort(all_ys)
+            gaps = np.diff(sy)
+            if len(gaps) > 0:
+                split_y = sy[int(np.argmax(gaps))] + np.max(gaps) / 2.0
+                lower = [c for c in filtered if c["cy"] < split_y]
+                upper = [c for c in filtered if c["cy"] >= split_y]
+                if len(upper) >= expected_total:
+                    filtered = upper
+                elif len(lower) >= expected_total:
+                    filtered = lower
+
+        if len(filtered) < expected_total:
+            return None, float("inf"), 0, expected_total
+
+        # ---- row_step 估算 ----
+        min_step = img_h * 0.010
+        max_step = img_h * 0.085
+        all_steps = []
+        for ci in range(n_cols):
+            col_cands = sorted(
+                [c for c in filtered
+                 if np.argmin(np.abs(col_centers - c["cx"])) == ci],
+                key=lambda c: c["cy"]
+            )
+            for k in range(len(col_cands) - 1):
+                gap = col_cands[k + 1]["cy"] - col_cands[k]["cy"]
+                if min_step <= gap <= max_step:
+                    all_steps.append(gap)
+        row_step = float(np.median(all_steps)) if all_steps else (
+            (max(c["cy"] for c in filtered) - min(c["cy"] for c in filtered)) / max(n_rows - 1, 1)
+        )
+
+        # ---- 搜索最佳 y_start ----
+        ys_all = sorted(set(round(c["cy"], 1) for c in filtered if c["cy"] < img_h * 0.4))
+        if not ys_all:
+            ys_all = sorted(set(round(c["cy"], 1) for c in filtered))
+        step_candidates = [row_step * s for s in [0.96, 0.98, 1.0, 1.02, 1.04]]
+        match_tol = max(avg_w, avg_h) * 1.8
+
+        best_grid = None
+        best_score = -1.0
+        best_total_err = float("inf")
+        best_matched = 0
+
+        for y_start in ys_all:
+            for step in step_candidates:
+                row_centers = np.array(
+                    [y_start + i * step for i in range(n_rows)], dtype=np.float64
+                )
+                used = [False] * len(filtered)
+                matched = 0
+                total_dist = 0.0
+                grid = [[None for _ in range(n_cols)] for _ in range(n_rows)]
+
+                for ri in range(n_rows):
+                    for ci in range(n_cols):
+                        gx, gy = col_centers[ci], row_centers[ri]
+                        best_idx, best_d = -1, float("inf")
+                        for idx, c in enumerate(filtered):
+                            if used[idx]:
+                                continue
+                            d = np.sqrt((c["cx"] - gx) ** 2 + (c["cy"] - gy) ** 2)
+                            if d < best_d:
+                                best_d = d; best_idx = idx
+                        if best_idx >= 0 and best_d <= match_tol:
+                            grid[ri][ci] = filtered[best_idx]
+                            used[best_idx] = True
+                            matched += 1; total_dist += best_d
+
+                score = matched * 1000 - total_dist
+                if score > best_score:
+                    best_score = score; best_grid = grid
+                    best_total_err = total_dist; best_matched = matched
+
+        if best_grid is None:
+            return None, float("inf"), 0, expected_total
+
+        # ---- 构建 questions ----
+        questions = []
+        for ri, row in enumerate(best_grid):
+            q_id = start_qid + ri
+            opts = {}
+            for ci, cand in enumerate(row):
+                if cand is None:
+                    return None, float("inf"), best_matched, expected_total
+                opt_label = option_labels[ci]
+                r = cand.get("r", max(cand["w"], cand["h"]) / 2.0)
+                cx, cy = cand["cx"], cand["cy"]
+                half = int(r + max(4, int(r * self.ROI_PADDING_RATIO)))
+                opts[opt_label] = {
+                    "x": max(0, int(cx - half)),
+                    "y": max(0, int(cy - half)),
+                    "w": min(half * 2, img_w - max(0, int(cx - half))),
+                    "h": min(half * 2, img_h - max(0, int(cy - half))),
+                }
+            questions.append({"id": q_id, "options": opts})
+
+        return questions, best_total_err, best_matched, expected_total
+
+    # ==================== 多列分块拟合 ====================
+
+    def _fit_multi_column_blocks(
+        self,
+        candidates: List[dict],
+        question_count: int,
+        option_labels: List[str],
+        img_w: int, img_h: int,
+        block_count: int = 1,
+    ) -> Tuple[Optional[List[dict]], float, int, int]:
+        """将候选框按 x 分 block_count 个块，每块独立拟合。
+
+        返回: (all_questions, total_error, matched, expected)
+        """
+        n_cols = len(option_labels)
+        expected_total = question_count * n_cols
+
+        if block_count <= 1:
+            return self._fit_single_block_grid(
+                candidates, question_count, option_labels, img_w, img_h, 1
+            )
+
+        column_runs, _ = self._find_option_column_runs(
+            candidates, question_count, option_labels, img_w, block_count
+        )
+        if column_runs:
+            block_q_counts = self._question_counts_by_block(question_count, block_count)
+
+            # 逐块拟合
+            all_questions = []
+            total_matched = 0
+            total_error = 0.0
+            qid_offset = 1
+
+            for bi, run in enumerate(column_runs):
+                col_centers = run["centers"]
+                avg_w = float(np.mean([c["w"] for c in candidates])) if candidates else 40.0
+                x_tol = max(avg_w * 1.15, img_w * 0.012)
+                block_candidates = [
+                    c for c in candidates
+                    if float(np.min(np.abs(col_centers - c["cx"]))) <= x_tol
+                ]
+                b_qs, b_err, b_match, b_exp = self._fit_block_with_columns(
+                    block_candidates, col_centers, block_q_counts[bi], option_labels,
+                    img_w, img_h, start_qid=qid_offset,
+                )
+                if b_qs is None:
+                    break
+                all_questions.extend(b_qs)
+                total_matched += b_match
+                total_error += b_err
+                qid_offset += block_q_counts[bi]
+            else:
+                return all_questions, total_error, total_matched, expected_total
+
+        flexible_qs, flexible_err, flexible_match, flexible_expected = (
+            self._fit_flexible_layout(
+                candidates, question_count, option_labels,
+                img_w, img_h, block_count=block_count,
+            )
+        )
+        if flexible_qs is not None:
+            return flexible_qs, flexible_err, flexible_match, flexible_expected
+
+        return None, float("inf"), 0, expected_total
+
+    # ==================== 布局自动识别 ====================
+
+    def auto_detect_layout(
+        self,
+        candidates: List[dict],
+        question_count: int,
+        option_labels: List[str],
+        img_w: int, img_h: int,
+    ) -> Tuple[Optional[List[dict]], str, dict]:
+        """自动尝试 1/2/3 列布局，返回最佳结果。
+
+        返回: (questions, layout_name, debug)
+        """
+        n_cols = len(option_labels)
+        expected_total = question_count * n_cols
+
+        max_blocks = min(4, question_count)
+        trial_layouts = [
+            (
+                {1: "single_column", 2: "double_column", 3: "triple_column"}.get(
+                    block_count, f"{block_count}_column"
+                ),
+                block_count,
+            )
+            for block_count in range(1, max_blocks + 1)
+        ]
+
+        best_layout = "single_column"
+        best_questions = None
+        best_score = -1.0
+        debug = {"trials": []}
+
+        for layout_name, block_count in trial_layouts:
+            qs, total_err, matched, expected = self._fit_multi_column_blocks(
+                candidates, question_count, option_labels,
+                img_w, img_h, block_count=block_count,
+            )
+            missing = expected - matched
+            # 评分: matched 满分 + missing 重罚 - error 轻微扣分
+            score = matched * 10000 - missing * 5000 - total_err
+            trial = {
+                "layout": layout_name,
+                "blocks": block_count,
+                "matched": matched,
+                "expected": expected,
+                "missing": missing,
+                "error": round(total_err, 1),
+                "score": round(score, 1),
+            }
+            debug["trials"].append(trial)
+            print(f"[LAYOUT DEBUG] try {layout_name} (blocks={block_count}) "
+                  f"matched={matched}/{expected} missing={missing} "
+                  f"err={total_err:.0f} score={score:.0f}")
+
+            if qs is not None and score > best_score:
+                best_score = score
+                best_questions = qs
+                best_layout = layout_name
+
+        # 封装最终选择
+        chosen = [t for t in debug["trials"] if t["layout"] == best_layout][0]
+        debug["chosen"] = best_layout
+        print(f"[LAYOUT DEBUG] chosen layout={best_layout} "
+              f"score={best_score:.0f} matched={chosen['matched']}/{chosen['expected']}")
+
+        if best_questions is None or chosen["matched"] < chosen["expected"] * 0.95:
+            return None, best_layout, debug
+
+        return best_questions, best_layout, debug
+
     # ==================== 生成配置 ====================
 
     def generate_config(
@@ -455,7 +1189,10 @@ class TemplateCalibrator:
 
         img_h, img_w = img.shape[:2]
         gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        user_options = [str(o).upper() for o in valid_options]
+        valid_options = user_options
         expected_total = question_count * len(valid_options)
+        min_required = question_count * 2
 
         n_hough = 0
         hough_cands = []
@@ -503,11 +1240,11 @@ class TemplateCalibrator:
             merged = merged[:max_keep]
             n_merged = len(merged)
 
-        if n_merged < expected_total:
+        if n_merged < min_required:
             diag = [
                 f"检测到的选项框数量不足。",
                 f"选项形状: {option_shape}",
-                f"期望: {expected_total} 个（{question_count}题×{len(valid_options)}选项）",
+                f"至少需要: {min_required} 个（{question_count}题×每题至少2选项）",
                 f"图片: {img_w}×{img_h}",
             ]
             if option_shape == "square":
@@ -518,78 +1255,77 @@ class TemplateCalibrator:
                 diag += [f"轮廓过滤: {contour_stats}"]
             return None, None, "\n".join(diag)
 
-        # 规则网格拟合（方框和圆圈共用）
-        grid, debug = self._fit_regular_grid_single_column(
-            merged, question_count, valid_options, img_w, img_h,
-        )
+        # 规则网格拟合（支持自动识别 / 单列 / 双列 / 三列）
+        detected_layout = layout_mode
+        if layout_mode in ("自动识别", ""):
+            questions, detected_layout, debug = self.auto_detect_layout(
+                merged, question_count, valid_options, img_w, img_h,
+            )
+        elif layout_mode in ("双列纵向", "三列纵向"):
+            block_count = 2 if layout_mode == "双列纵向" else 3
+            questions, _, matched, expected = self._fit_multi_column_blocks(
+                merged, question_count, valid_options,
+                img_w, img_h, block_count=block_count,
+            )
+            debug = {"matched": matched, "expected": expected}
+            if questions is None or matched < expected * 0.95:
+                diag = [
+                    f"行列聚类失败（{layout_mode}）。",
+                    f"选项形状: {option_shape}",
+                    f"匹配: {matched}/{expected}",
+                    f"候选: Hough={n_hough} Contour={n_contour} 合并={n_merged}",
+                    f"图片: {img_w}×{img_h}",
+                ]
+                return None, None, "\n".join(diag)
+        else:
+            # 传统单列纵向路径（向后兼容）
+            questions, _, matched, expected = self._fit_multi_column_blocks(
+                merged, question_count, valid_options,
+                img_w, img_h, block_count=1,
+            )
+            debug = {"matched": matched, "expected": expected}
+            if questions is None or matched < expected * 0.95:
+                diag = [
+                    f"行列聚类失败（{layout_mode}）。",
+                    f"选项形状: {option_shape}",
+                    f"匹配: {matched}/{expected}",
+                    f"候选: Hough={n_hough} Contour={n_contour} 合并={n_merged}",
+                    f"图片: {img_w}×{img_h}",
+                ]
+                return None, None, "\n".join(diag)
 
-        if grid is None:
+        if questions is None:
+            trials = debug.get("trials", [])
             diag = [
                 f"行列聚类失败。",
                 f"选项形状: {option_shape}",
-                f"候选: 合并={n_merged}",
+                f"候选: Hough={n_hough} Contour={n_contour} 合并={n_merged}",
                 f"图片: {img_w}×{img_h}",
             ]
-            if option_shape != "square":
-                diag[2] = f"候选: Hough={n_hough} Contour={n_contour} 合并={n_merged}"
-            if "col_centers" in debug:
-                diag.append(f"列中心: {debug['col_centers']}")
-                diag.append(f"各列候选数: {debug['col_counts']}")
-            if "filtered_count" in debug:
-                diag.append(f"过滤后: {debug['filtered_count']} 个")
-            if "estimated_row_step" in debug:
-                diag.append(f"估算 row_step: {debug['estimated_row_step']}")
-            if "best_y_start" in debug:
-                diag.append(f"最佳 y_start: {debug['best_y_start']}")
-            if "best_row_step" in debug:
-                diag.append(f"最佳 row_step: {debug['best_row_step']}")
-            if "error" in debug:
-                diag.append(f"\n{debug['error']}")
+            for t in trials:
+                diag.append(
+                    f"  {t['layout']}: matched={t['matched']}/{t['expected']} "
+                    f"score={t['score']}"
+                )
+            if "chosen" in debug:
+                diag.append(f"尝试选择: {debug['chosen']}")
             return None, None, "\n".join(diag)
 
-        # 构建 questions — 圆圈用 r+padding，方框用 w/h+padding
-        is_square = (option_shape == "square")
-        if is_square:
-            padding = max(4, int(min(
-                np.mean([c["w"] for row in grid for c in row]),
-                np.mean([c["h"] for row in grid for c in row])
-            ) * 0.20))
-        else:
-            all_radii = [c.get("r", max(c["w"], c["h"]) / 2.0)
-                        for row in grid for c in row]
-            median_r = float(np.median(all_radii)) if all_radii else 20.0
-            padding = max(4, int(median_r * self.ROI_PADDING_RATIO))
-
-        questions = []
-        for row_idx, row_cands in enumerate(grid):
-            q_id = row_idx + 1
-            options = {}
-            for col_idx, cand in enumerate(row_cands):
-                opt_label = valid_options[col_idx]
-                if is_square:
-                    pad = padding
-                    x = max(0, cand["x"] - pad)
-                    y = max(0, cand["y"] - pad)
-                    w_roi = min(cand["w"] + 2 * pad, img_w - x)
-                    h_roi = min(cand["h"] + 2 * pad, img_h - y)
-                    options[opt_label] = {"x": x, "y": y, "w": w_roi, "h": h_roi}
-                else:
-                    r = cand.get("r", max(cand["w"], cand["h"]) / 2.0)
-                    cx, cy = cand["cx"], cand["cy"]
-                    half = int(r + padding)
-                    options[opt_label] = {
-                        "x": max(0, int(cx - half)),
-                        "y": max(0, int(cy - half)),
-                        "w": min(half * 2, img_w - max(0, int(cx - half))),
-                        "h": min(half * 2, img_h - max(0, int(cy - half))),
-                    }
-            questions.append({"id": q_id, "options": options})
+        # questions 已在拟合阶段构建完毕，直接使用
+        used_labels = []
+        for opt in valid_options:
+            if any(opt in q.get("options", {}) for q in questions):
+                used_labels.append(opt)
+        if not used_labels:
+            used_labels = list(user_options or valid_options)
 
         config = {
             "template": {"width": img_w, "height": img_h},
+            "layout_mode": detected_layout,
             "option_shape": option_shape,
-            "option_labels": [str(o) for o in valid_options],
+            "option_labels": used_labels,
             "question_count": question_count,
+            "question_types": {str(q["id"]): "single" for q in questions},
             "questions": questions,
             "corner_markers": {
                 "top_left": [0, 0], "top_right": [img_w, 0],
