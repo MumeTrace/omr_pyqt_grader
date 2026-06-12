@@ -304,4 +304,4 @@ pyinstaller --onefile --name OMRGrader --noconsole main.py
 
 ## License
 
-MIT
+GPL-3.0
