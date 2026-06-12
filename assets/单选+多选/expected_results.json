@@ -1,0 +1,15 @@
+{
+  "student_01_full_correct_expected_100.png": {
+    "score": 100,
+    "wrong_questions": []
+  },
+  "student_02_some_wrong_multi_expected_partial.png": {
+    "wrong_questions": [
+      5,
+      11,
+      15,
+      22,
+      29
+    ]
+  }
+}

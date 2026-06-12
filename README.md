@@ -1,307 +1,184 @@
 # 答题卡自动阅卷系统
 
-基于 PyQt5 + OpenCV 的桌面端 OMR（光学标记识别）答题卡自动阅卷工具，无需专用硬件，普通扫描仪或手机拍照即可使用。
+基于 PyQt5 + OpenCV 的桌面端 OMR（光学标记识别）阅卷工具。支持普通图片模板标定、标准答案卡识别、单张阅卷、批量阅卷和 Excel/CSV 导出。
 
-## 功能列表
+## 功能
 
 | 功能 | 说明 |
 |------|------|
-| 模板配置管理 | 新建/切换/删除模板 profile，每个 profile 包含模板图片和 ROI 坐标配置 |
-| 半自动模板标定 | 上传空白答题卡 → 自动检测选项圆圈/方框 → 生成 `template_config.json` |
-| 模板编辑器 | 预览图中点击选中/移动/缩放/删除/新增 ROI，手动微调检测结果 |
-| 单张阅卷 | 上传学生答题卡，一键阅卷，显示得分、错题、需复核，标注图可视化 |
-| 标准答案卡识别 | 上传已填涂的标准答案卡，自动识别所有题目的正确选项 |
-| 批量阅卷 | 批量选择学生答题卡，逐张识别，表格展示结果 |
-| Excel / CSV 导出 | 批量结果导出为 .xlsx 或 .csv（UTF-8 BOM） |
-| 深浅主题切换 | 支持浅色/深色两种主题 |
+| 模板配置管理 | 新建、切换、删除模板 profile，每个 profile 保存模板图片、ROI 坐标、题型和选项配置 |
+| 半自动模板标定 | 上传空白答题卡，自动检测圆圈/方框选项区域，生成模板配置 |
+| 多布局识别 | 支持单列、双列、三列和自动识别，适配 CET-4 风格多题块答题卡 |
+| 混合题型 | 支持单选、多选、范围题型设置，如 1-10 单选、11-20 多选 |
+| 混合选项数 | 支持每题不同选项数量，如前面 A-D，后面 A-H |
+| 模板编辑器 | 点击预览选中 ROI，可移动、缩放、删除或新增选项框 |
+| 标准答案 | 支持手动输入，也支持上传已填涂标准答案卡自动识别 |
+| 阅卷评分 | 支持单选精确匹配、多选集合匹配，输出错题和需复核题 |
+| 批量阅卷 | 批量选择学生答题卡，统一识别、评分并导出结果 |
+| 导出 | 支持 `.xlsx` 和 UTF-8 BOM `.csv` |
 
-## 快速开始
+## 环境
 
-### 环境
-
+- Windows
 - Python 3.8+
-- Windows 
+- 依赖见 `requirements.txt`
 
-### 安装
+安装依赖：
 
 ```bash
 pip install -r requirements.txt
+pip install pyinstaller
 ```
 
-### 运行
+运行源码版：
 
 ```bash
 python main.py
 ```
 
-## 使用指南
+## 使用流程
 
-### 方式一：默认演示配置（快速体验）
+### 1. 新建模板
 
-1. 启动程序，左侧显示默认模板图片（800×1100，10 题 A-D）
-2. 在「标准答案」输入框输入答案字符串（如 `ACDBABCDAC`），点击「使用标准答案」
-3. 上传学生答题卡图片，点击「开始阅卷」
+1. 启动程序，点击「新建模板配置」。
+2. 输入模板名称。
+3. 上传一张未填涂的空白答题卡图片。
+4. 设置题目数量、选项集合、选项形状和排列方式。
+5. 如果整张卷可能出现 A-H，请选择 `A-H 八选项` 或自定义 `ABCDEFGH`；程序会按每题实际检测到的选项保存 ROI。
+6. 设置题型：全部单选、全部多选，或用范围设置混合题型。
+7. 点击「自动检测选项区域」。
+8. 在预览图中检查绿色选项框，必要时手动微调。
+9. 点击「保存模板配置」。
 
-### 方式二：新建模板配置（正式使用）
+### 2. 设置标准答案
 
-**步骤 1 — 新建模板**
-1. 在「模板配置管理」区域点击「新建模板配置」
-2. 填写模板名称（如"高三英语 20 题 A-D"）
-3. 上传一张**空白**答题卡模板图片（未填涂的原始答题卡）
-4. 设置题目数量、选项集合、选项形状（圆圈/方框）、排列方式
-5. 点击「自动检测选项区域」
+可以使用两种方式：
 
-**步骤 2 — 检查与微调**
-6. 预览图中会显示所有检测到的选项框（红色 = 当前选中，绿色 = 其他）
-7. **点击**预览图中的任意选项框可选中它
-8. 使用「左移/右移/上移/下移」微调位置（每次 5px），「放大/缩小」调整尺寸
-9. 可删除选中的框或新增缺失的框
-10. 确认所有框覆盖正确后，点击「保存模板配置」
+- 手动输入：单选可写连续字符串，如 `ACDB`；多选/混合答案建议用逗号分隔，如 `A,AC,BD,D`。
+- 标准答案卡识别：上传已按正确答案填涂的答题卡，点击「识别标准答案卡」。
 
-**步骤 3 — 设置标准答案**
+标准答案卡识别复用 `OMRGrader.detect_answers()`。如果模板题型未设置为多选，程序仍会把 `MULTI + filled_options` 转换为多选标准答案，以提高容错性。
 
-方式 A — 手动输入：在「标准答案」输入框输入答案字符串（如 `ACDBABCDAC...`），点击「使用标准答案」。
+### 3. 单张阅卷
 
-方式 B — 自动识别：上传一张已填涂正确答案的「标准答案卡」，点击「识别标准答案卡」，程序自动解析出每题的标准选项。
+1. 上传学生答题卡。
+2. 点击「开始阅卷」。
+3. 查看得分、正确题数、错题、需复核题。
+4. 标注图中会显示每题识别结果。
 
-**步骤 4 — 阅卷**
-11. 上传学生答题卡，点击「开始阅卷」
-12. 查看得分、正确题数、错题号、需复核题号
-13. 需复核的题目包括：未填涂、多选、填涂不清晰导致置信度低的情况
+### 4. 批量阅卷
 
-### 批量阅卷
+1. 点击「批量选择学生答题卡」。
+2. 选择多张图片。
+3. 点击「开始批量阅卷」。
+4. 结果可导出为 Excel 或 CSV。
 
-1. 在「批量阅卷」区域点击「批量选择学生答题卡」
-2. 选择多张图片后点击「开始批量阅卷」
-3. 结果在表格中展示：序号、文件名、识别状态、得分、正确题数、错题、需复核
-4. 点击「导出 Excel」或「导出 CSV」保存结果
+## 答案格式
 
-## 核心算法
-
-### OMR 识别流水线 (`omr_core.py`)
-
-#### 1. 图像预处理 `_preprocess()`
-
-```
-输入彩色图 → cv2.cvtColor(COLOR_BGR2GRAY) 灰度化
-           → cv2.GaussianBlur(5x5) 高斯去噪
-           → cv2.createCLAHE(clipLimit=2.0, tileGridSize=8x8) 自适应直方图均衡化
-           → cv2.adaptiveThreshold(ADAPTIVE_GAUSSIAN, blockSize=21, C=10) 二值化
-输出: (gray, equalized, binary)
-```
-
-| 参数 | 值 | 作用 |
-|------|:--:|------|
-| CLAHE_CLIP | 2.0 | 限制对比度放大，防止噪声过度增强 |
-| CLAHE_TILE | 8×8 | 分块大小，小块更精细但更慢 |
-| ADAPTIVE_BLOCK | 21 | 自适应阈值邻域大小 |
-| ADAPTIVE_C | 10 | 从均值减去的常数，值越大二值化越"黑" |
-
-#### 2. 答题卡定位 `_detect_card_corners()`
-
-三级降级策略：
-
-| 优先级 | 策略 | 条件 | 说明 |
-|:------:|------|------|------|
-| 1 | 最大外框四边形 | 面积 ≥ 图片 50% 且宽高 ≥ 图片 60% | 检测 `RETR_EXTERNAL` 轮廓，`approxPolyDP` 拟合四边形 |
-| 2 | 四角定位标记 | 四角 1/5 区域内轮廓质心 | 传统定位点方案 |
-| 3 | 图片四角兜底 | 直接取 (0,0), (w,0), (0,h), (w,h) | 无边框时的兜底 |
-
-#### 3. 透视校正
-
-角点排序 `_order_points()`：`sum(x+y)` 最小=左上、最大=右下；`diff(y-x)` 最小=右上、最大=左下。
-
-```
-cv2.getPerspectiveTransform(src_ordered, dst_points)
-cv2.warpPerspective(img, M, (template_w, template_h))
-```
-
-**同尺寸跳过优化**：若输入图尺寸与模板 `(template_w, template_h)` 完全一致，跳过定位和透视校正，直接使用原图——避免内部文字/题号被误检测为角点。
-
-#### 4. 填涂分析 `_analyze_fill()`
-
-对每个选项的 ROI 矩形区域：
-
-| 步骤 | 操作 | 目的 |
+| 场景 | 示例 | 说明 |
 |------|------|------|
-| 1 | `cv2.threshold(OTSU + BINARY_INV)` | 自适应二值化，填涂区域变为白色 |
-| 2 | `cv2.morphologyEx(OPEN + CLOSE, 3x3)` | 形态学开闭运算，去除噪点和断裂 |
-| 3 | `cv2.countNonZero()` | 统计白色像素数 |
-| 4 | `cv2.connectedComponentsWithStats()` | 计算最大连通域面积 |
-| 5 | 中心区域密度 | 取 ROI 中间 50%（x: 25%~75%, y: 25%~75%）统计白色占比 |
+| 全部单选 | `ACDB` | 每个字符表示一道题 |
+| 含多选 | `A,AC,BD,D` | 用逗号或分号分隔，每段一道题 |
+| 多选顺序 | `CA` | 会标准化为 `AC` |
 
-**多特征融合打分**：
+## 模板配置说明
 
-```
-fill_score = 0.75 × center_density + 0.25 × connected_ratio
-```
-
-| 特征 | 权重 | 填涂圆圈典型值 | 空心圆圈典型值 | 设计意图 |
-|------|:--:|:--:|:--:|------|
-| `center_density` | 75% | 0.8~1.0 | 0.0~0.05 | 空心圆边框在边缘，中心为空 |
-| `connected_ratio` | 25% | 0.5~0.7 | 0.05~0.1 | 辅助排除孤立噪点 |
-
-#### 5. 答题判定 `_determine_answer()`
-
-| 判定条件 | flag | answer |
-|----------|------|--------|
-| 所有选项 `fill_score < 0.20` | `UNANSWERED` | `?` |
-| ≥2 个选项 `fill_score ≥ 0.20` | `MULTI` | `MULTI` |
-| 仅 1 个达标，但 `max - 2nd < 0.08` | `UNCERTAIN` | 最高分选项 |
-| 仅 1 个达标，且 `max - 2nd ≥ 0.08` | `OK` | 最高分选项 |
-
-| 阈值 | 值 | 意义 |
-|------|:--:|------|
-| `FILL_THRESHOLD` | 0.20 | 判定"已填涂"的最低 fill_score |
-| `UNCERTAIN_GAP` | 0.08 | 最大值与次大值的差距阈值 |
-
-#### 6. 评分 `grade()`
-
-```
-每道题: answer == 标准答案 且 flag == "OK" → 正确
-       否则 → 错题
-       flag 为 UNCERTAIN / MULTI / UNANSWERED → 需复核
-score = round(正确数 / 总题数 × 100)
-```
-
-### 模板标定算法 (`template_calibrator.py`)
-
-#### 圆圈模式
-
-1. **HoughCircles 多参数尝试**：`param2 = [25, 20, 15]`，遇 ≥ 期望数 × 60% 即停止
-2. 动态半径估算：`minRadius = max(8, min_dim×0.006)`，`maxRadius = max(15, min_dim×0.025)`
-3. `medianBlur + GaussianBlur` 去噪后输入 Hough 梯度法
-4. 过滤：半径偏离中位数 50% 以上者丢弃，太靠边缘者丢弃
-
-#### 方框模式
-
-1. 跳过 HoughCircles，直接 `RETR_LIST` 轮廓检测
-2. `Otsu 二值化 → 闭运算连接边框 → findContours`
-3. 过滤：宽高比 0.55~1.45，`extent`（面积/外接矩形）0.10~1.2，排除边缘
-
-#### 通用后处理
-
-**1D K-Means 聚类**（纯 NumPy 实现，零外部依赖）：
-
-```
-分位数初始化 k 个中心 → 迭代：
-  分配: label[i] = argmin |x[i] - center|
-  更新: center[j] = mean(x[label == j])
-  收敛 or 30 轮 → 停止
-```
-
-**列聚类**：对候选的 `cx` 做 K-Means → 4 个列中心（A/B/C/D）
-
-**行距估算**：对每列候选按 `cy` 排序 → 相邻 cy 差值 → 筛选合理范围 → 取中位数作为 `row_step`
-
-**打分搜索最佳 `y_start`**：
-
-```
-候选 y_start ∈ {过滤后候选 cy | cy < img_h × 0.4}
-step ∈ {row_step × [0.96, 0.98, 1.00, 1.02, 1.04]}
-评估: score = matched × 1000 - total_distance
-      其中 matched = 网格点匹配成功数，total_distance = 候选到理论点距离和
-取最高分 → 输出 20 行 × 4 列网格
-```
-
-**最大间距法去离群**：y 排序后找最大相邻间距 → 切分为上下两组 → 保留较大组（去除标题栏/页脚杂散圆）
-
-### 成绩导出 (`exporter.py`)
-
-```
-pandas.DataFrame(rows) → 按 EXPORT_COLUMNS 排序
-  → .to_excel(save_path, engine="openpyxl")    # .xlsx
-  → .to_csv(save_path, encoding="utf-8-sig")   # .csv （BOM 防中文乱码）
-```
-
-### 路径管理 (`app_paths.py`)
-
-| 场景 | 路径来源 |
-|------|----------|
-| 普通运行 | `os.path.dirname(os.path.dirname(__file__))` → 项目根目录 |
-| PyInstaller 打包 | `sys._MEIPASS`（临时解压目录） |
-| 用户数据 | Windows: `%APPDATA%/omr_pyqt_grader/`，其他: `~/.omr_pyqt_grader/` |
-| 模板配置 profile | `{appdata}/template_profiles/{profile_id}/template_config.json` + `template.png` |
-| 图片加载 | `np.fromfile + cv2.imdecode`（兼容中文路径，替代 `cv2.imread`） |
-
-## 项目结构
-
-```
-omr_pyqt_grader/
-├── main.py                        # 程序入口
-├── requirements.txt               # Python 依赖
-├── .gitignore                     # Git 排除规则
-├── README.md                      # 本文件
-├── config/
-│   └── template_config.json       # 默认演示配置（800×1100，10 题 A-D）
-├── assets/
-│   └── template.png               # 默认演示模板图片
-├── omr_grader/                    # 核心包
-│   ├── __init__.py
-│   ├── answer_parser.py           # 标准答案字符串解析（"ACDB" → {1:"A", 2:"C", 3:"D", 4:"B"}）
-│   ├── app_paths.py               # 路径管理 + settings 持久化 + profile 管理
-│   ├── exporter.py                # Excel/CSV 导出（pandas + openpyxl）
-│   ├── omr_core.py                # OMR 核心识别与评分算法
-│   ├── template_calibrator.py     # 半自动模板标定器
-│   └── ui_main.py                 # PyQt5 主界面 + 模板标定对话框 + 模板编辑器
-└── docs/                          # 开发文档
-    ├── 第一阶段开发.md
-    ├── 第二阶段开发.md
-    ├── 第三阶段.md
-    └── 打包发布说明.md
-```
-
-## 模板配置 JSON 格式
+模板配置位于用户数据目录下的 `template_profiles/<profile_id>/template_config.json`，核心字段如下：
 
 ```json
 {
-  "profile_name": "高三英语 20 题 A-D",
+  "profile_name": "CET-4 30Q all multi",
   "template": { "width": 1240, "height": 1754 },
+  "layout_mode": "double_column",
   "option_shape": "circle",
   "option_labels": ["A", "B", "C", "D"],
-  "question_count": 20,
-  "corner_markers": {
-    "top_left": [0, 0], "top_right": [1240, 0],
-    "bottom_left": [0, 1754], "bottom_right": [1240, 1754]
+  "question_count": 30,
+  "question_types": {
+    "1": "multiple",
+    "2": "multiple"
   },
   "questions": [
     {
       "id": 1,
       "options": {
-        "A": { "x": 260, "y": 160, "w": 40, "h": 40 },
-        "B": { "x": 320, "y": 160, "w": 40, "h": 40 },
-        "C": { "x": 380, "y": 160, "w": 40, "h": 40 },
-        "D": { "x": 440, "y": 160, "w": 40, "h": 40 }
+        "A": { "x": 120, "y": 430, "w": 28, "h": 28 },
+        "B": { "x": 165, "y": 430, "w": 28, "h": 28 },
+        "C": { "x": 210, "y": 430, "w": 28, "h": 28 },
+        "D": { "x": 255, "y": 430, "w": 28, "h": 28 }
       }
     }
   ]
 }
 ```
 
-`option_shape` 为 `"circle"`（圆圈选项）或 `"square"`（方框选项），旧版 JSON 不包含此字段时默认视为 `"circle"`。
+说明：
 
-## 打包为 exe
+- `option_labels` 是整张卷可能出现的选项全集。
+- 每道题的实际选项以 `questions[].options` 为准，所以允许某些题是 A-D，另一些题是 A-H。
+- `question_types` 支持 `single` 和 `multiple`。
+- 评分时多选题按集合比较，忽略选项顺序。
 
-```bash
-# onedir 模式（推荐）
-pyinstaller --onedir --name OMRGrader --noconsole main.py
+## 项目结构
 
-# onefile 模式
-pyinstaller --onefile --name OMRGrader --noconsole main.py
+```text
+omr_pyqt_grader/
+├── main.py
+├── requirements.txt
+├── OMRGrader.spec
+├── README.md
+├── assets/
+├── config/
+├── docs/
+├── omr_grader/
+│   ├── answer_parser.py
+│   ├── app_paths.py
+│   ├── exporter.py
+│   ├── omr_core.py
+│   ├── template_calibrator.py
+│   └── ui_main.py
+└── results/
 ```
 
-> 打包产物通过 GitHub Releases 分发，不提交到源码仓库。详见 [`docs/打包发布说明.md`](docs/打包发布说明.md)。
+## 打包 exe
+
+项目提供 `OMRGrader.spec`，推荐使用 spec 打包：
+
+```bash
+pyinstaller OMRGrader.spec --clean --noconfirm
+```
+
+打包完成后，产物位于：
+
+```text
+dist/OMRGrader/OMRGrader.exe
+```
+
+`build/` 和 `dist/` 是打包产物目录，通常不提交到 Git；需要发布时可把 `dist/OMRGrader` 压缩后上传到 Release。
+
+## 开发检查
+
+语法检查：
+
+```bash
+python -m py_compile omr_grader\template_calibrator.py omr_grader\ui_main.py omr_grader\omr_core.py
+```
+
+打包前建议删除旧产物：
+
+```powershell
+Remove-Item -Recurse -Force build, dist
+```
 
 ## 技术栈
 
-| 组件 | 库 | 用途 |
-|------|------|------|
-| GUI | PyQt5 ≥ 5.15 | 主界面、对话框、表格、信号/槽 |
-| 图像处理 | OpenCV ≥ 4.5 | 灰度化、二值化、HoughCircles、透视变换、形态学操作 |
-| 数值计算 | NumPy ≥ 1.19 | 数组运算、K-Means 聚类、百分位数 |
-| 数据导出 | pandas ≥ 1.5 + openpyxl ≥ 3.1 | Excel/CSV 写入 |
-| 打包 | PyInstaller | 生成独立 exe |
+| 组件 | 库 |
+|------|----|
+| GUI | PyQt5 |
+| 图像处理 | OpenCV |
+| 数值计算 | NumPy |
+| 表格导出 | pandas, openpyxl |
+| 打包 | PyInstaller |
 
-## License
+## 说明
 
-MIT
+本项目适合固定版式答题卡的批量识别。模板自动检测完成后，务必检查预览图中的 ROI 是否覆盖真实选项圆/框；扫描歪斜、拍照阴影、过低分辨率、填涂过浅都会影响识别稳定性。
